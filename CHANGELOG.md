@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.1.4 (2026-12-27)
+- Fixed the SKILL.md frontmatter (a colon in the description made the metadata line invalid). No other change.
+
 ## 0.1.3 (2026-12-27)
 - Auth headers are never forwarded on a redirect for any request method (POST included); every request to the target origin is fetched with redirects off.
 - A claim that names a URL is backed only by a check of exactly that URL (not a parent or child page).

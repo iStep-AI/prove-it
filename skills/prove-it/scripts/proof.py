@@ -20,7 +20,7 @@ import subprocess
 import sys
 import time
 
-VERSION = "0.1.3"
+VERSION = "0.1.4"
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_DEVICE_SCRIPT = os.path.join(HERE, "device_check.cjs")
 
