@@ -1,6 +1,6 @@
 ---
 name: prove-it
-description: Stops an agent from saying "done", "fixed" or "it works" until it has shown proof. It runs the tests and records the real result, opens the live page on iPhone, iPad, Android and desktop sizes with screenshots, checks console errors, HTTP status, broken links and horizontal overflow, confirms the text you changed is really on the page, and writes PROOF.md that marks every claim VERIFIED, NOT VERIFIED or FAILED, plus what was never checked. Use when the user says "is it done", "verify", "did it work", "ship it", "prove it", "check on mobile", "does it look right on my phone", "QA this", or asks for a final check on a PR or deploy, and automatically before you report that any UI or web work is complete.
+description: Stops an agent from saying "done", "fixed" or "it works" until it has shown proof. It runs the tests and records the real result, opens the live page on iPhone, iPad, Android and desktop sizes with screenshots, checks console errors, HTTP status, broken links and horizontal overflow, confirms the text you changed is really on the page, and writes PROOF.md that marks every claim VERIFIED, NOT VERIFIED or FAILED, plus what was never checked. Use only for software and web work: when the user asks whether code, a PR, a deploy or a web page is done or working ("is it done", "did it work", "ship it", "prove it", "verify this fix", "check on mobile", "does it look right on my phone", "QA this"), and before you report that any code or UI work is complete. Do not use it for general fact-checking or non-software questions.
 metadata: {"openclaw":{"emoji":"🔎","requires":{"bins":["python3","node"]}}}
 ---
 
@@ -12,7 +12,7 @@ Resolve every `scripts/...` path against this skill's folder (the folder that ho
 
 ## When this applies
 
-- The user asks: "is it done", "did it work", "verify", "ship it", "check on mobile", "QA this".
+- The user asks, about code, a PR, a deploy or a web page: "is it done", "did it work", "verify", "ship it", "check on mobile", "QA this". Not for general fact-checking or questions that are not about software.
 - You are about to say "done", "fixed", "working" or "ready" about code, a PR, a deploy or a web page. Do this first, every time, for UI and web work.
 
 ## Step 1: Write the claims
@@ -89,9 +89,9 @@ Read the whole PROOF.md. Warnings (small tap targets, third-party failures) are 
 
 ## What this skill touches
 
-- Runs: the test command you pass with `--test` (in `--cwd` or the current folder), `python3` for `scripts/proof.py`, and `node` for `scripts/device_check.cjs` (Playwright, headless Chromium).
+- Runs: the test command you pass with `--test` (a shell command you chose; it runs with your normal environment) (in `--cwd` or the current folder), `python3` for `scripts/proof.py`, and `node` for `scripts/device_check.cjs` (Playwright, headless Chromium).
 - Network: only the URLs you pass with `--url`, plus what those pages load and, with `--links`, GET requests to links found on them (same site unless you add `--external-links`). No data is sent to iStep or anyone else.
-- Files written: `PROOF.md`, `proof/` (screenshots, `results.json`, `contact-sheet.png`) next to it, and optionally the `--json` file. Nothing else is read or changed. Header values come from `--header` or `PROVEIT_HEADERS` and are never written to the report.
+- Files written: `PROOF.md`, `proof/` (screenshots, `results.json`, `contact-sheet.png`) next to it, and optionally the `--json` file. Nothing else is read or changed. The page checker (node) receives only a short allow-list of environment variables (PATH, HOME, proxy and Playwright settings), not your other secrets. Header values come from `--header` or `PROVEIT_HEADERS` and are never written to the report.
 - Needs `python3` and `node`; Playwright 1.62.1 only for page checks.
 
 ## Quick reference

@@ -47,7 +47,7 @@ class CliWithoutBrowser(unittest.TestCase):
         r = self.run_cli("--help")
         self.assertEqual(r.returncode, 0)
         self.assertIn("--expect-text", r.stdout)
-        self.assertEqual(self.run_cli("--version").stdout.strip(), "0.1.2")
+        self.assertEqual(self.run_cli("--version").stdout.strip(), "0.1.3")
 
     def test_usage_errors_exit_2(self):
         self.assertEqual(self.run_cli().returncode, 2)
@@ -250,6 +250,66 @@ class RedirectHeaderIntegration(unittest.TestCase):
                            env={**os.environ, "PROVEIT_HEADERS": json.dumps({"X-Bypass": "tok123"})})
             self.assertTrue(any(p == "/start" and h.get("x-bypass") == "tok123" for p, h in seen_main), seen_main)
             self.assertTrue(any(p == "/landing" for p, _ in seen_other), seen_other)
+            self.assertFalse([1 for _, h in seen_other if "x-bypass" in h], seen_other)
+        finally:
+            main.shutdown()
+            other.shutdown()
+            shutil.rmtree(out, ignore_errors=True)
+
+
+@unittest.skipUnless(playwright_ready(), "Playwright + Chromium not available")
+class PostRedirectHeaderIntegration(unittest.TestCase):
+    """A POST from the page that is redirected to another origin must not carry the header either."""
+
+    def test_post_redirect_does_not_leak(self):
+        seen_other = []
+
+        class Other(_Recorder):
+            seen = seen_other
+
+            def do_POST(self):
+                self.seen.append((self.path, {k.lower(): v for k, v in self.headers.items()}))
+                self.send_response(200)
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        other = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Other)
+        threading.Thread(target=other.serve_forever, daemon=True).start()
+        op = other.server_address[1]
+        seen_main = []
+
+        class Main(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                seen_main.append((self.path, {k.lower(): v for k, v in self.headers.items()}))
+                body = (b'<!doctype html><title>p</title><meta name="viewport" content="width=device-width"><h1>p</h1>'
+                        b'<script>fetch("/go",{method:"POST",body:"x"}).catch(()=>{})</script>')
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                seen_main.append((self.path, {k.lower(): v for k, v in self.headers.items()}))
+                self.send_response(307)
+                self.send_header("Location", "http://localhost:%d/landed" % op)
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        main = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Main)
+        threading.Thread(target=main.serve_forever, daemon=True).start()
+        out = tempfile.mkdtemp(prefix="prove-it-post-")
+        try:
+            subprocess.run([NODE, DEVICE_CHECK, "http://127.0.0.1:%d/" % main.server_address[1], "--out", out,
+                            "--devices", "desktop", "--no-sheet", "--wait", "500"],
+                           capture_output=True, text=True, timeout=120,
+                           env={**os.environ, "PROVEIT_HEADERS": json.dumps({"X-Bypass": "tok123"})})
+            self.assertTrue(any(p == "/go" and h.get("x-bypass") == "tok123" for p, h in seen_main), seen_main)
             self.assertFalse([1 for _, h in seen_other if "x-bypass" in h], seen_other)
         finally:
             main.shutdown()

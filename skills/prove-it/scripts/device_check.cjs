@@ -8,7 +8,7 @@
 const fs = require('fs');
 const path = require('path');
 
-const VERSION = '0.1.2';
+const VERSION = '0.1.3';
 const PLAYWRIGHT_VERSION = '1.62.1';
 const INSTALL_HELP =
   'Playwright is not installed.\n' +
@@ -129,11 +129,13 @@ async function attachHeaders(ctx, targetOrigin, headers) {
       return carried ? route.continue({ headers: clean }) : route.continue();
     }
     const merged = { ...withoutHeaders(req.headers(), headers), ...extra };
-    if (req.method() !== 'GET' && req.method() !== 'HEAD') return route.continue({ headers: merged });
+    const probeOnly = targetLocal && req.resourceType() === 'document' && (req.method() === 'GET' || req.method() === 'HEAD');
     try {
+      // Fetch with redirects OFF for every method (a POST included), so the header can never follow a redirect.
       const resp = await route.fetch({ headers: merged, maxRedirects: 0 });
       const isRedirect = resp.status() >= 300 && resp.status() < 400 && resp.headers()['location'];
-      if (isRedirect || !targetLocal) return route.fulfill({ response: resp });
+      // Only a local page document is loaded by the browser itself (see isLocalHost); that is a GET, so it is probed first.
+      if (isRedirect || !probeOnly) return route.fulfill({ response: resp });
       return route.continue({ headers: merged });
     } catch (e) {
       return route.abort();

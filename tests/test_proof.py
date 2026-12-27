@@ -269,6 +269,17 @@ class EvidenceStrictnessTests(unittest.TestCase):
         self.assertEqual(other["evidence"], [])
         self.assertIn("does not contain any checked text", other["reason"])
 
+    def test_claim_naming_a_child_or_parent_page_is_not_verified(self):
+        ev = with_ids(proof.evidence_from_results(results(url="https://example.test/"), "D"))
+        self.assertEqual(proof.judge_claim("[devices] https://example.test/checkout fits on a phone", ev)["verdict"], proof.NOT_VERIFIED)
+        ev2 = with_ids(proof.evidence_from_results(results(url="https://example.test/checkout"), "D"))
+        self.assertEqual(proof.judge_claim("[devices] https://example.test/ fits on a phone", ev2)["verdict"], proof.NOT_VERIFIED)
+        self.assertEqual(proof.judge_claim("[devices] https://example.test/checkout/ fits on a phone", ev2)["verdict"], proof.VERIFIED)
+
+    def test_child_env_drops_secrets(self):
+        env = proof.child_env({"PATH": "/bin", "HOME": "/h", "PLAYWRIGHT_PATH": "/p", "OPENAI_API_KEY": "x", "GITHUB_TOKEN": "y", "AWS_SECRET_ACCESS_KEY": "z"})
+        self.assertEqual(set(env), {"PATH", "HOME", "PLAYWRIGHT_PATH"})
+
     def test_page_claim_naming_another_url_is_not_verified(self):
         ev = with_ids(proof.evidence_from_results(results(url="https://example.test/"), "D"))
         wrong = proof.judge_claim("[devices] https://other.test/checkout fits on a phone", ev)

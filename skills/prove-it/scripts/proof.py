@@ -20,7 +20,7 @@ import subprocess
 import sys
 import time
 
-VERSION = "0.1.2"
+VERSION = "0.1.3"
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_DEVICE_SCRIPT = os.path.join(HERE, "device_check.cjs")
 
@@ -193,6 +193,16 @@ def evidence_from_results(data, label_prefix: str, base_dir: str = "") -> list:
     return out
 
 
+# The page checker needs a normal shell environment (to find node and the browser), not your tokens: pass only these.
+_ENV_KEEP = re.compile(r"^(PATH|HOME|USER|LOGNAME|SHELL|TMPDIR|TMP|TEMP|LANG|LC_\w+|TZ|TERM|DISPLAY|XDG_\w+|PLAYWRIGHT_\w+|"
+                       r"NODE_(PATH|OPTIONS|EXTRA_CA_CERTS)|(HTTPS?|NO|ALL)_PROXY|(https?|no|all)_proxy|SSL_CERT_(FILE|DIR)|"
+                       r"SystemRoot|windir|APPDATA|LOCALAPPDATA|USERPROFILE|PROGRAMFILES.*|COMSPEC|PATHEXT)$")
+
+
+def child_env(environ=None) -> dict:
+    return {k: v for k, v in (environ if environ is not None else os.environ).items() if _ENV_KEEP.match(k)}
+
+
 def run_device_check(spec: dict, out_dir: str, script: str, node: str, devices=None, links=False, extra=None):
     """Run device_check.cjs for one URL spec. Returns (evidence list, error string or None)."""
     node_bin = shutil.which(node) or None
@@ -209,11 +219,9 @@ def run_device_check(spec: dict, out_dir: str, script: str, node: str, devices=N
         if not sep or not name.strip():
             return [], "--header must look like name:value"
         hdrs[name.strip()] = value.strip()
-    env = dict(os.environ)
+    env = child_env()
     if hdrs:
         env["PROVEIT_HEADERS"] = json.dumps(hdrs)
-    else:
-        env.pop("PROVEIT_HEADERS", None)
     for t in spec.get("expect", []):
         cmd += ["--expect-text", t]
     if devices:
@@ -284,7 +292,7 @@ def _norm(t: str) -> str:
 
 
 def _norm_url(u: str) -> str:
-    return u.strip().rstrip("/.").lower()
+    return u.strip().split("#", 1)[0].rstrip("/.").lower()
 
 
 def evidence_matches_claim(kind: str, e: dict, claim_text: str):
@@ -304,7 +312,7 @@ def evidence_matches_claim(kind: str, e: dict, claim_text: str):
         named = [_norm_url(u) for u in _URL_RE.findall(claim_text)]
         if named:
             have = _norm_url(e.get("url", ""))
-            if not any(have == n or have.startswith(n + "/") or n.startswith(have + "/") for n in named):
+            if have not in named:  # the exact page that was checked, not a parent or a child of it
                 return False, f"{e['id']} {kind}: the claim names a different page than the one checked ({e.get('url', '?')})"
     return True, ""
 
