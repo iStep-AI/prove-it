@@ -1,0 +1,547 @@
+#!/usr/bin/env python3
+"""proof.py: turn "it works" into evidence. Runs tests, checks pages on devices, writes PROOF.md.
+
+Every claim ends up as VERIFIED, NOT VERIFIED or FAILED. VERIFIED is only ever printed next to evidence
+(a test run that really ran tests, a device check that really loaded the page). No evidence, no VERIFIED.
+
+Exit codes: 0 everything verified, 1 something FAILED, 2 usage/environment error, 3 incomplete (NOT VERIFIED left).
+Standard library only (Python 3.9+). Page checks need node + Playwright (see device_check.cjs).
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as _dt
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+VERSION = "0.1.0"
+HERE = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_DEVICE_SCRIPT = os.path.join(HERE, "device_check.cjs")
+
+VERIFIED, NOT_VERIFIED, FAILED = "VERIFIED", "NOT VERIFIED", "FAILED"
+KINDS = ("tests", "devices", "text", "links")
+TAG_ALIASES = {"tests": "tests", "test": "tests", "devices": "devices", "device": "devices", "ui": "devices",
+               "mobile": "devices", "page": "devices", "text": "text", "links": "links", "link": "links"}
+UI_WORDS = re.compile(r"\b(mobile|phone|iphone|android|ipad|tablet|responsive|layout|viewport|screen|page|site|"
+                      r"website|button|menu|modal|ui|css|renders?|displays?|visible|looks?)\b", re.I)
+TEXT_WORDS = re.compile(r"\b(text|copy|wording|headline|heading|says?|reads?|label(?:led|ed)?|caption|title)\b", re.I)
+LINK_WORDS = re.compile(r"\b(links?|hrefs?|404s?|redirects?)\b", re.I)
+TEST_WORDS = re.compile(r"\b(tests?|suite|passes|passing|green|regression|unit|ci)\b", re.I)
+
+# A command that exits 0 after running nothing proves nothing.
+EMPTY_TEST_PATTERNS = [
+    r"\bRan 0 tests?\b", r"\bcollected 0 items\b", r"\bno tests? (found|ran|to run|specified)\b",
+    r"\bTests?:\s+0 total\b", r"^#\s*tests\s+0\b", r"\b0 passing\b", r"\bNo test files found\b",
+    r"\bno tests collected\b", r"\b0 tests? (passed|run|ran)\b", r"\bNo tests were run\b",
+]
+_EMPTY_RE = [re.compile(p, re.I | re.M) for p in EMPTY_TEST_PATTERNS]
+# Keys that look like keys: keep them out of a report that may be pasted into a PR. Built so this file itself
+# stays clean under a "secret grep".
+_SECRET_RE = re.compile(r"\b(?:s" + r"k|p" + r"k|gh[pousr])[-_][A-Za-z0-9_]{16,}|Bearer\s+[A-Za-z0-9._~+/=-]{16,}|"
+                        r"(?i:(?:token|secret|passw(?:or)?d|api[_-]?key)\s*[=:]\s*)\S+")
+
+
+class ProofError(Exception):
+    """Bad input (arguments, malformed results file)."""
+
+
+def redact(text: str) -> str:
+    return _SECRET_RE.sub("[redacted]", text)
+
+
+# ---------------------------------------------------------------- tests
+
+def classify_test(exit_code, output: str, timed_out: bool = False):
+    """Return (status, reason). status: passed | failed | empty | timeout."""
+    if timed_out:
+        return "timeout", "command timed out"
+    if exit_code != 0:
+        return "failed", f"exit code {exit_code}"
+    for rx in _EMPTY_RE:
+        if rx.search(output or ""):
+            return "empty", "exit code 0 but the output says no tests ran"
+    return "passed", "exit code 0"
+
+
+def tail_lines(output: str, n: int = 15, width: int = 240):
+    lines = [ln.rstrip() for ln in (output or "").splitlines() if ln.strip()]
+    return [ln[:width] for ln in lines[-n:]]
+
+
+def run_test(cmd: str, cwd=None, timeout: int = 600):
+    start = time.time()
+    timed_out = False
+    try:
+        proc = subprocess.Popen(cmd, shell=True, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, errors="replace", start_new_session=(os.name != "nt"))
+        try:
+            out, _ = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            try:
+                os.killpg(proc.pid, signal.SIGKILL) if os.name != "nt" else proc.kill()
+            except (ProcessLookupError, PermissionError):
+                proc.kill()
+            out, _ = proc.communicate()
+        code = proc.returncode
+    except OSError as e:
+        out, code = f"could not start command: {e}", 127
+    status, reason = classify_test(code, out or "", timed_out)
+    return {
+        "kind": "tests", "command": redact(cmd), "exit_code": code, "status": status, "reason": reason,
+        "seconds": round(time.time() - start, 1), "tail": [redact(x) for x in tail_lines(out or "")],
+        "cwd": cwd or os.getcwd(),
+    }
+
+
+# ---------------------------------------------------------------- device results
+
+def parse_device_results(data) -> dict:
+    """Validate a device_check results.json and reduce it to evidence entries. Raises ProofError."""
+    if not isinstance(data, dict) or not isinstance(data.get("devices"), list) or not data.get("url"):
+        raise ProofError("not a device_check results.json (needs 'url' and 'devices')")
+    devices = []
+    for d in data["devices"]:
+        if not isinstance(d, dict) or d.get("verdict") not in ("pass", "warn", "fail") or "id" not in d:
+            raise ProofError(f"device entry malformed: {str(d)[:80]}")
+        devices.append(d)
+    return {"url": data["url"], "devices": devices, "links": data.get("links"), "sheet": data.get("contactSheet"),
+            "generatedAt": data.get("generatedAt", "")}
+
+
+def _is_text_problem(p: str) -> bool:
+    return p.startswith("expected text not on page")
+
+
+def evidence_from_results(data, label_prefix: str, base_dir: str = "") -> list:
+    """Turn parsed results into evidence dicts of kind devices (+ text, + links when they were requested)."""
+    r = parse_device_results(data)
+    out = []
+    devs = r["devices"]
+    bad = [d for d in devs if [p for p in d.get("problems", []) if not _is_text_problem(p)]]
+    warned = [d for d in devs if d["verdict"] != "fail" and d.get("warnings")] + [d for d in devs if d["verdict"] == "warn"]
+    if not devs:
+        status, reason = "empty", "no devices in results"
+    elif bad:
+        status, reason = "failed", f"{len(bad)} of {len(devs)} devices failed"
+    else:
+        status, reason = "passed", f"{len(devs)} devices loaded the page with no blocking problems"
+    out.append({"kind": "devices", "url": r["url"], "status": status, "reason": reason, "devices": devs,
+                "warn_count": len({d["id"] for d in warned}), "sheet": r["sheet"], "base_dir": base_dir,
+                "generatedAt": r["generatedAt"]})
+    texts = {}
+    for d in devs:
+        for e in d.get("expectText", []) or []:
+            texts.setdefault(e.get("text", "?"), []).append((d.get("label", d["id"]), bool(e.get("found"))))
+    if texts:
+        missing = {t: [lab for lab, ok in v if not ok] for t, v in texts.items()}
+        miss = {t: m for t, m in missing.items() if m}
+        out.append({"kind": "text", "url": r["url"], "status": "failed" if miss else "passed",
+                    "reason": ("; ".join(f'"{t}" missing on {", ".join(m)}' for t, m in miss.items())
+                               if miss else f"{len(texts)} expected text(s) found on every device"),
+                    "texts": list(texts)})
+    lk = r["links"]
+    if isinstance(lk, dict) and "checked" in lk:
+        broken = lk.get("broken", []) or []
+        if lk["checked"] == 0:
+            out.append({"kind": "links", "url": r["url"], "status": "empty", "reason": "no links were checked", "broken": []})
+        else:
+            out.append({"kind": "links", "url": r["url"], "status": "failed" if broken else "passed",
+                        "reason": (f"{len(broken)} of {lk['checked']} links broken" if broken else f"{lk['checked']} links OK"),
+                        "broken": broken})
+    return out
+
+
+def run_device_check(spec: dict, out_dir: str, script: str, node: str, devices=None, links=False, extra=None):
+    """Run device_check.cjs for one URL spec. Returns (evidence list, error string or None)."""
+    node_bin = shutil.which(node) or None
+    if not node_bin:
+        return [], f"'{node}' not found on PATH: device checks need Node.js"
+    if not os.path.isfile(script):
+        return [], f"device_check script not found: {script}"
+    os.makedirs(out_dir, exist_ok=True)
+    cmd = [node_bin, script, spec["url"], "--out", out_dir]
+    # Header values go to node through the environment, not argv (argv shows up in `ps`).
+    hdrs = {}
+    for h in spec.get("headers", []):
+        name, sep, value = h.partition(":")
+        if not sep or not name.strip():
+            return [], "--header must look like name:value"
+        hdrs[name.strip()] = value.strip()
+    env = dict(os.environ)
+    if hdrs:
+        env["PROVEIT_HEADERS"] = json.dumps(hdrs)
+    else:
+        env.pop("PROVEIT_HEADERS", None)
+    for t in spec.get("expect", []):
+        cmd += ["--expect-text", t]
+    if devices:
+        cmd += ["--devices", devices]
+    if links:
+        cmd += ["--links"]
+    cmd += extra or []
+    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", env=env)
+    res_path = os.path.join(out_dir, "results.json")
+    if p.returncode == 2 or not os.path.isfile(res_path):
+        return [], "device_check could not run: " + redact(" ".join(tail_lines(p.stdout, 4)))
+    try:
+        with open(res_path, encoding="utf-8") as f:
+            return evidence_from_results(json.load(f), "D", base_dir=out_dir), None
+    except (ValueError, ProofError) as e:
+        return [], f"device_check results unreadable: {e}"
+
+
+# ---------------------------------------------------------------- claims
+
+CLAIM_TAG = re.compile(r"^\s*\[([a-z, ]+)\]\s*")
+
+
+def parse_claim(raw: str):
+    """'[tests] x works' -> (['tests'], 'x works'). Unknown tags raise ProofError."""
+    m = CLAIM_TAG.match(raw)
+    tags = []
+    text = raw.strip()
+    if m:
+        for t in re.split(r"[ ,]+", m.group(1).strip()):
+            if not t:
+                continue
+            if t not in TAG_ALIASES:
+                raise ProofError(f"unknown claim tag [{t}]. Use: tests, devices (ui), text, links")
+            k = TAG_ALIASES[t]
+            if k not in tags:
+                tags.append(k)
+        text = raw[m.end():].strip()
+    if not text:
+        raise ProofError("empty claim")
+    return tags, text
+
+
+def required_kinds(tags, text, present_kinds):
+    """Which evidence kinds a claim needs.
+
+    Tagged claims need exactly their tags. Untagged claims need the kinds their own words imply (UI words ->
+    devices, test words -> tests, copy words -> text, link words -> links). A claim whose words imply nothing is
+    "unscoped": passing evidence elsewhere in the report must not rubber-stamp it, so it can never be VERIFIED.
+    """
+    if tags:
+        return list(tags), "tagged"
+    need = []
+    for kind, rx in (("tests", TEST_WORDS), ("devices", UI_WORDS), ("text", TEXT_WORDS), ("links", LINK_WORDS)):
+        if rx.search(text):
+            need.append(kind)
+    if not need:
+        return [], "unscoped: the claim does not say what proves it (tag it [tests], [devices], [text] or [links])"
+    return need, "implied by the wording"
+
+
+def judge_claim(raw: str, evidence: list) -> dict:
+    tags, text = parse_claim(raw)
+    present = [k for k in KINDS if any(e["kind"] == k for e in evidence)]
+    need, why = required_kinds(tags, text, present)
+    res = {"claim": text, "needs": need, "why_needs": why, "evidence": [], "verdict": NOT_VERIFIED, "reason": ""}
+    if not need:
+        res["reason"] = why
+        return res
+    notes = []
+    failed, unproven = [], []
+    for k in need:
+        items = [e for e in evidence if e["kind"] == k]
+        if not items:
+            unproven.append(f"no {k} evidence")
+            continue
+        for e in items:
+            res["evidence"].append(e["id"])
+            if e["status"] in ("failed", "timeout"):
+                failed.append(f"{e['id']} {k}: {e['reason']}")
+            elif e["status"] == "empty":
+                unproven.append(f"{e['id']} {k}: {e['reason']}")
+            elif e.get("warn_count"):
+                notes.append(f"{e['id']} has {e['warn_count']} device warning(s)")
+    if failed:
+        res["verdict"], res["reason"] = FAILED, "; ".join(failed)
+    elif unproven:
+        res["verdict"], res["reason"] = NOT_VERIFIED, "; ".join(unproven)
+    elif not res["evidence"]:
+        res["verdict"], res["reason"] = NOT_VERIFIED, "no evidence"
+    else:
+        res["verdict"], res["reason"] = VERIFIED, "; ".join(notes) or "all required evidence passed"
+    return res
+
+
+def overall_verdict(claims: list, evidence: list) -> str:
+    if any(e["status"] in ("failed", "timeout") for e in evidence) or any(c["verdict"] == FAILED for c in claims):
+        return FAILED
+    if not evidence or any(c["verdict"] == NOT_VERIFIED for c in claims) or any(e["status"] == "empty" for e in evidence):
+        return NOT_VERIFIED
+    if not claims:
+        return VERIFIED  # evidence only, all of it passed
+    return VERIFIED
+
+
+def exit_code_for(verdict: str) -> int:
+    return {VERIFIED: 0, FAILED: 1, NOT_VERIFIED: 3}[verdict]
+
+
+# ---------------------------------------------------------------- report
+
+def auto_not_verified(evidence: list, saw: list, device_runs_had_links: bool) -> list:
+    kinds = {e["kind"] for e in evidence}
+    out = []
+    if "tests" not in kinds:
+        out.append("No tests were run for this change.")
+    else:
+        out.append("Tests that mock external services (payments, email, AI, shipping, other APIs) do not prove those "
+                   "services work. Run one real call before claiming an integration works.")
+    if "devices" not in kinds:
+        out.append("No page was opened on any device (phone, tablet, desktop).")
+    else:
+        out.append("Devices are emulated with Chromium. Real iOS Safari and Android Chrome were not used.")
+        out.append("Only the URLs listed above were loaded. Logged-in screens and multi-step flows were not exercised "
+                   "unless listed.")
+        if not device_runs_had_links and "links" not in kinds:
+            out.append("Links on the page were not checked (run with --links).")
+        if not saw:
+            out.append("Nobody has recorded looking at the screenshots yet. This tool measures layout and errors; it "
+                       "cannot judge whether the page looks right.")
+    return out
+
+
+def _rel(path: str, start: str) -> str:
+    try:
+        return os.path.relpath(path, start)
+    except ValueError:
+        return path
+
+
+def _git_line(cwd):
+    try:
+        head = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=cwd, capture_output=True, text=True, timeout=10)
+        if head.returncode != 0:
+            return None
+        dirty = subprocess.run(["git", "status", "--porcelain"], cwd=cwd, capture_output=True, text=True, timeout=10)
+        return f"{head.stdout.strip()}{' (uncommitted changes present)' if dirty.stdout.strip() else ''}"
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def render_markdown(report: dict, out_dir: str) -> str:
+    """Render PROOF.md. Refuses to print VERIFIED for a claim without evidence ids."""
+    for c in report["claims"]:
+        if c["verdict"] == VERIFIED and not c["evidence"]:
+            raise ProofError(f"refusing to print VERIFIED without evidence: {c['claim']!r}")
+    L = []
+    a = L.append
+    a(f"# PROOF: {report['overall']}")
+    a("")
+    a(f"Generated {report['generated']} by prove-it {VERSION}." + (f" Code at commit {report['git']}." if report.get("git") else ""))
+    a("")
+    if report["claims"]:
+        a("## Claims")
+        a("")
+        for c in report["claims"]:
+            a(f"### {c['verdict']}: {c['claim']}")
+            a(f"- Needs: {', '.join(c['needs'])} ({c['why_needs']})" if c["needs"] else f"- Needs: not stated ({c['why_needs']})")
+            a(f"- Evidence: {', '.join(c['evidence']) or 'none'}")
+            a(f"- Why: {c['reason']}")
+            a("")
+    else:
+        a("No claims were passed (--claim). Evidence below stands on its own.")
+        a("")
+    tests = [e for e in report["evidence"] if e["kind"] == "tests"]
+    if tests:
+        a("## Tests run")
+        a("")
+        for e in tests:
+            label = {"passed": "PASSED", "failed": "FAILED", "empty": "NOTHING RAN", "timeout": "TIMED OUT"}[e["status"]]
+            a(f"### {e['id']}: {label}")
+            a(f"- Command: `{e['command']}`")
+            a(f"- Exit code: {e['exit_code']} ({e['reason']}), {e['seconds']}s, in `{e['cwd']}`")
+            a("- Last lines of output:")
+            a("")
+            a("```")
+            L.extend(e["tail"] or ["(no output)"])
+            a("```")
+            a("")
+    devs = [e for e in report["evidence"] if e["kind"] == "devices"]
+    for e in devs:
+        a(f"## Page on devices: {e['url']} ({e['id']}: {e['status'].upper()})")
+        a("")
+        a(f"{e['reason']}. Checked {e.get('generatedAt', '')}.")
+        a("")
+        if e.get("sheet_path"):
+            a(f"![contact sheet, all devices side by side]({_rel(e['sheet_path'], out_dir)})")
+            a("")
+        a("| Device | Viewport | HTTP | Load | JS errors | Overflow | Small taps | Verdict |")
+        a("|---|---|---|---|---|---|---|---|")
+        for d in e["devices"]:
+            vp = d.get("viewport") or {}
+            ov = (d.get("overflow") or {}).get("px")
+            tt = d.get("tapTargets")
+            a(f"| {d.get('label', d['id'])} | {vp.get('width', '?')}x{vp.get('height', '?')} | {d.get('status') or '-'} | "
+              f"{d.get('loadMs', '-')} ms | {len(d.get('consoleErrors', [])) + len(d.get('pageErrors', []))} | "
+              f"{'+' + str(ov) + 'px' if ov else 'none' if ov == 0 else '-'} | {tt['count'] if tt else 'n/a'} | {d['verdict'].upper()} |")
+        a("")
+        for tag, key in (("FAIL", "problems"), ("warn", "warnings")):
+            grouped = {}
+            for d in e["devices"]:
+                for msg in d.get(key, []):
+                    grouped.setdefault(msg, []).append(d.get("label", d["id"]))
+            for msg, labels in grouped.items():
+                who = "all devices" if len(labels) == len(e["devices"]) and len(labels) > 1 else ", ".join(labels)
+                a(f"- {tag} ({who}): {msg}")
+        a("")
+        shots = [d for d in e["devices"] if d.get("screenshot")]
+        if shots:
+            a("Screenshots: " + ", ".join(f"[{d.get('label', d['id'])}]({_rel(os.path.join(e['base_dir'], d['screenshot']), out_dir)})" for d in shots))
+            a("")
+    for e in report["evidence"]:
+        if e["kind"] == "text":
+            a(f"## Text on the page ({e['id']}: {e['status'].upper()})")
+            a("")
+            a(f"{e['url']}: {e['reason']}.")
+            a("")
+        elif e["kind"] == "links":
+            a(f"## Links ({e['id']}: {e['status'].upper()})")
+            a("")
+            a(f"{e['url']}: {e['reason']}.")
+            for b in e.get("broken", [])[:15]:
+                a(f"- broken: {b.get('status') or b.get('error')} {b.get('url')}")
+            a("")
+    if report["saw"]:
+        a("## What I saw in the screenshots")
+        a("")
+        for s in report["saw"]:
+            a(f"- {s}")
+        a("")
+    a("## NOT verified")
+    a("")
+    for n in report["not_verified"]:
+        a(f"- {n}")
+    a("")
+    for e in report["errors"]:
+        a(f"> Could not collect evidence: {e}")
+    return "\n".join(L).rstrip() + "\n"
+
+
+# ---------------------------------------------------------------- CLI
+
+class _UrlAction(argparse.Action):
+    def __call__(self, parser, ns, value, option_string=None):
+        if ns.urls is None:
+            ns.urls = []
+        ns.urls.append({"url": value, "headers": [], "expect": []})
+
+
+class _PerUrl(argparse.Action):
+    def __call__(self, parser, ns, value, option_string=None):
+        if not getattr(ns, "urls", None):
+            parser.error(f"{option_string} must come after a --url")
+        ns.urls[-1][self.dest].append(value)
+
+
+def build_parser():
+    p = argparse.ArgumentParser(
+        prog="proof.py", description="Collect evidence and write PROOF.md: tests run, pages checked on devices, claims marked "
+        "VERIFIED / NOT VERIFIED / FAILED.",
+        epilog="Exit codes: 0 verified, 1 failed, 2 usage error, 3 incomplete. Claim tags: '[tests] ...', '[devices] ...', "
+        "'[text] ...', '[links] ...'. Untagged claims need the evidence their wording implies; a claim that names nothing stays NOT VERIFIED.")
+    p.add_argument("--claim", action="append", default=[], metavar="TEXT", help="what you are about to say is true (repeatable)")
+    p.add_argument("--test", action="append", default=[], metavar="CMD", help="test command to run and record (repeatable)")
+    p.add_argument("--test-timeout", type=int, default=600, metavar="SEC")
+    p.add_argument("--cwd", default=None, help="directory to run test commands in (default: current)")
+    p.add_argument("--url", action=_UrlAction, dest="urls", default=None, metavar="URL", help="page to open on all devices (repeatable)")
+    p.add_argument("--expect-text", action=_PerUrl, dest="expect", metavar="TEXT", help="text that must be on the preceding --url")
+    p.add_argument("--header", action=_PerUrl, dest="headers", metavar="K:V", help="request header for the preceding --url")
+    p.add_argument("--results", action="append", default=[], metavar="FILE", help="use an existing device_check results.json instead of running one")
+    p.add_argument("--devices", default=None, help="device list passed to device_check (default all)")
+    p.add_argument("--links", action="store_true", help="also check same-origin links on each --url")
+    p.add_argument("--saw", action="append", default=[], metavar="TEXT", help="what you saw in the screenshots (repeatable)")
+    p.add_argument("--not-verified", action="append", default=[], metavar="TEXT", help="something you did not check (repeatable)")
+    p.add_argument("--out", default="PROOF.md", help="report path (default ./PROOF.md)")
+    p.add_argument("--dir", default=None, help="folder for screenshots and results (default: proof/ next to the report)")
+    p.add_argument("--json", default=None, metavar="FILE", help="also write the machine-readable report here")
+    p.add_argument("--device-script", default=DEFAULT_DEVICE_SCRIPT, help=argparse.SUPPRESS)
+    p.add_argument("--node", default="node", help="node binary (default: node)")
+    p.add_argument("--version", action="version", version=VERSION)
+    return p
+
+
+def assign_ids(evidence: list):
+    counters = {"tests": "T", "devices": "D", "text": "X", "links": "L"}
+    n = {k: 0 for k in counters}
+    for e in evidence:
+        n[e["kind"]] += 1
+        e["id"] = f"{counters[e['kind']]}{n[e['kind']]}"
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    out_path = os.path.abspath(args.out)
+    out_dir = os.path.dirname(out_path)
+    work_dir = os.path.abspath(args.dir) if args.dir else os.path.join(out_dir, "proof")
+    evidence, errors = [], []
+
+    for cmd in args.test:
+        print(f"running: {redact(cmd)}", file=sys.stderr)
+        evidence.append(run_test(cmd, cwd=args.cwd, timeout=args.test_timeout))
+
+    for i, spec in enumerate(args.urls or [], 1):
+        print(f"device check: {spec['url']}", file=sys.stderr)
+        ev, err = run_device_check(spec, os.path.join(work_dir, f"device-check-{i}"), args.device_script, args.node,
+                                   devices=args.devices, links=args.links)
+        evidence += ev
+        if err:
+            errors.append(f"{spec['url']}: {err}")
+    for path in args.results:
+        try:
+            with open(path, encoding="utf-8") as f:
+                evidence += evidence_from_results(json.load(f), "D", base_dir=os.path.dirname(os.path.abspath(path)))
+        except (OSError, ValueError, ProofError) as e:
+            errors.append(f"{path}: {e}")
+
+    for e in evidence:  # contact sheet path for the report
+        if e["kind"] == "devices" and e.get("sheet"):
+            e["sheet_path"] = os.path.join(e["base_dir"], e["sheet"])
+    assign_ids(evidence)
+
+    claims = []
+    try:
+        for raw in args.claim:
+            claims.append(judge_claim(raw, evidence))
+    except ProofError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+
+    report = {
+        "overall": None, "generated": _dt.datetime.now().strftime("%Y-%m-%d %H:%M"), "git": _git_line(args.cwd or os.getcwd()),
+        "claims": claims, "evidence": evidence, "saw": args.saw, "errors": errors,
+        "not_verified": args.not_verified + auto_not_verified(evidence, args.saw, args.links),
+    }
+    report["overall"] = overall_verdict(claims, evidence)
+    if errors and report["overall"] == VERIFIED:
+        report["overall"] = NOT_VERIFIED
+    try:
+        md = render_markdown(report, out_dir)
+    except ProofError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    os.makedirs(out_dir, exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write(md)
+    if args.json:
+        with open(args.json, "w", encoding="utf-8") as f:
+            json.dump({k: v for k, v in report.items()}, f, indent=2, default=str)
+    for c in claims:
+        print(f"{c['verdict']:<12} {c['claim']}  [{', '.join(c['evidence']) or 'no evidence'}]")
+    print(f"overall: {report['overall']}  ->  {out_path}")
+    return exit_code_for(report["overall"])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

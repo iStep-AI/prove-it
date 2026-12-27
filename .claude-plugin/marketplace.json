@@ -1,0 +1,8 @@
+{
+  "name": "istep-prove-it",
+  "description": "iStep Prove It: your coding agent can't say done until it shows proof.",
+  "owner": { "name": "iStep", "url": "https://istep.dev" },
+  "plugins": [
+    { "name": "prove-it", "source": "./", "description": "Collect real evidence before saying done: test results, the live page on phone, tablet and desktop, and a PROOF.md that marks every claim VERIFIED, NOT VERIFIED or FAILED." }
+  ]
+}

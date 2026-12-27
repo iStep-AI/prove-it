@@ -1,0 +1,209 @@
+"""Integration test for device_check.cjs. Runs only when node and Playwright (with Chromium) are available.
+Point PLAYWRIGHT_PATH at a playwright install if it is not resolvable from here."""
+import functools
+import http.server
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SCRIPTS = os.path.join(HERE, "..", "skills", "prove-it", "scripts")
+DEVICE_CHECK = os.path.join(SCRIPTS, "device_check.cjs")
+NODE = shutil.which("node")
+
+PAGE = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fixture</title><style>body{margin:0;padding:16px;font-family:sans-serif}.wide{width:1200px;background:#fc9;padding:12px}
+.btn{display:inline-block;min-height:48px;min-width:120px;background:#06c;color:#fff;padding:12px}</style></head>
+<body><h1>Fixture page</h1><a class="btn" href="/ok.html">Order now</a>%s</body></html>"""
+
+
+def playwright_ready():
+    if not NODE:
+        return False
+    code = ("const p=require(process.env.PLAYWRIGHT_PATH||'playwright');"
+            "p.chromium.launch().then(b=>b.close().then(()=>process.exit(0))).catch(()=>process.exit(1))")
+    try:
+        return subprocess.run([NODE, "-e", code], capture_output=True, timeout=60).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+class QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+
+@unittest.skipUnless(NODE, "node is not installed")
+class CliWithoutBrowser(unittest.TestCase):
+    def run_cli(self, *args):
+        return subprocess.run([NODE, DEVICE_CHECK, *args], capture_output=True, text=True, timeout=30)
+
+    def test_help_and_version(self):
+        r = self.run_cli("--help")
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("--expect-text", r.stdout)
+        self.assertEqual(self.run_cli("--version").stdout.strip(), "0.1.0")
+
+    def test_usage_errors_exit_2(self):
+        self.assertEqual(self.run_cli().returncode, 2)
+        self.assertEqual(self.run_cli("ftp://x").returncode, 2)
+        self.assertEqual(self.run_cli("http://x", "--devices", "toaster").returncode, 2)
+
+
+@unittest.skipUnless(NODE, "node is not installed")
+class HeaderOriginRule(unittest.TestCase):
+    """Offline: the rule that decides where a --header may go."""
+    def js(self, body, env=None):
+        code = "const d=require(%s);%s" % (json.dumps(DEVICE_CHECK), body)
+        return subprocess.run([NODE, "-e", code], capture_output=True, text=True, timeout=30, env={**os.environ, **(env or {})})
+
+    def test_only_the_target_origin_gets_headers(self):
+        r = self.js("const H={'x-t':'v'},O='https://app.test';"
+                    "console.log(JSON.stringify(["
+                    "d.headersFor('https://app.test/a?b=1',O,H),"
+                    "d.headersFor('https://app.test:8443/a',O,H),"
+                    "d.headersFor('http://app.test/a',O,H),"
+                    "d.headersFor('https://cdn.app.test/a',O,H),"
+                    "d.headersFor('https://evil.test/a',O,H),"
+                    "d.headersFor('not a url',O,H),"
+                    "d.headersFor('https://app.test/a',O,{})]))")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout), [{"x-t": "v"}, None, None, None, None, None, None])
+
+    def test_env_headers_are_read_and_bad_json_is_rejected(self):
+        r = self.js("console.log(JSON.stringify(d.envHeaders()))", {"PROVEIT_HEADERS": '{"a":"b","n":1}'})
+        self.assertEqual(json.loads(r.stdout), {"a": "b", "n": "1"})
+        r = subprocess.run([NODE, DEVICE_CHECK, "http://127.0.0.1:9/"], capture_output=True, text=True, timeout=30,
+                           env={**os.environ, "PROVEIT_HEADERS": "{oops"})
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("PROVEIT_HEADERS", r.stderr)
+
+
+class _Recorder(http.server.BaseHTTPRequestHandler):
+    seen = None   # set per server: list of (path, headers dict)
+
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        self.seen.append((self.path, {k.lower(): v for k, v in self.headers.items()}))
+        if self.path.startswith("/main"):
+            body = ('<!doctype html><title>m</title><meta name="viewport" content="width=device-width">'
+                    '<h1>main</h1><img src="http://127.0.0.1:%d/pixel.gif"><a href="/ok.html">ok</a>' % self.server.other_port).encode()
+            ctype = "text/html"
+        else:
+            body, ctype = b"ok", "text/plain"
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+@unittest.skipUnless(playwright_ready(), "Playwright + Chromium not available (npm i -D playwright && npx playwright install chromium)")
+class HeaderOriginIntegration(unittest.TestCase):
+    def test_header_reaches_target_origin_only(self):
+        servers = []
+        for _ in range(2):
+            h = type("H", (_Recorder,), {"seen": []})
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), h)
+            srv.handler = h
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            servers.append(srv)
+        main_srv, other_srv = servers
+        main_srv.other_port = other_srv.server_address[1]
+        other_srv.other_port = main_srv.server_address[1]
+        out = tempfile.mkdtemp(prefix="prove-it-hdr-")
+        try:
+            r = subprocess.run([NODE, DEVICE_CHECK, "http://127.0.0.1:%d/main" % main_srv.server_address[1],
+                                "--out", out, "--devices", "desktop", "--no-sheet", "--wait", "200", "--links",
+                                "--external-links"],
+                               capture_output=True, text=True, timeout=120,
+                               env={**os.environ, "PROVEIT_HEADERS": json.dumps({"X-Bypass": "tok123"})})
+            self.assertIn(r.returncode, (0, 1), r.stdout + r.stderr)
+            mine = main_srv.handler.seen
+            theirs = other_srv.handler.seen
+            self.assertTrue(mine and all(h.get("x-bypass") == "tok123" for _, h in mine), mine)
+            self.assertTrue(any(p == "/pixel.gif" for p, _ in theirs), theirs)
+            self.assertFalse([1 for _, h in theirs if "x-bypass" in h], theirs)
+        finally:
+            for s in servers:
+                s.shutdown()
+                s.server_close()
+            shutil.rmtree(out, ignore_errors=True)
+
+
+@unittest.skipUnless(playwright_ready(), "Playwright + Chromium not available (npm i -D playwright && npx playwright install chromium)")
+class DeviceCheckIntegration(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="prove-it-")
+        site = os.path.join(cls.tmp, "site")
+        os.makedirs(site)
+        with open(os.path.join(site, "buggy.html"), "w") as f:
+            f.write(PAGE % '<div class="wide">a fixed 1200px banner</div>')
+        with open(os.path.join(site, "good.html"), "w") as f:
+            f.write(PAGE % "<p>Everything fits.</p>")
+        with open(os.path.join(site, "ok.html"), "w") as f:
+            f.write("<title>ok</title>ok")
+        handler = functools.partial(QuietHandler, directory=site)
+        cls.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        cls.port = cls.server.server_address[1]
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def check(self, page, *extra):
+        out = os.path.join(self.tmp, "out-" + page.replace(".", "-"))
+        r = subprocess.run([NODE, DEVICE_CHECK, f"http://127.0.0.1:{self.port}/{page}", "--out", out, "--wait", "200", "--no-scroll", *extra],
+                           capture_output=True, text=True, timeout=180)
+        with open(os.path.join(out, "results.json")) as f:
+            return r, json.load(f), out
+
+    def test_overflow_caught_on_phones_not_desktop(self):
+        r, res, out = self.check("buggy.html")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        by = {d["id"]: d for d in res["devices"]}
+        for phone in ("iphone-15", "iphone-15-pro-max", "pixel-7"):
+            self.assertGreater(by[phone]["overflow"]["px"], 100, phone)
+            self.assertEqual(by[phone]["verdict"], "fail")
+        self.assertEqual(by["desktop"]["overflow"]["px"], 0)
+        self.assertEqual(by["desktop"]["verdict"], "pass")
+        self.assertTrue(os.path.isfile(os.path.join(out, "contact-sheet.png")))
+        self.assertTrue(os.path.isfile(os.path.join(out, "iphone-15.png")))
+
+    def test_good_page_passes_and_expect_text(self):
+        r, res, _ = self.check("good.html", "--expect-text", "Order now", "--devices", "iphone-15,desktop", "--links", "--no-sheet")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(res["summary"]["fail"], 0)
+        self.assertTrue(all(e["found"] for d in res["devices"] for e in d["expectText"]))
+        self.assertEqual(res["links"]["broken"], [])
+
+    def test_missing_expected_text_fails(self):
+        r, res, _ = self.check("good.html", "--expect-text", "Gluten free menu", "--devices", "desktop", "--no-sheet")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("expected text not on page", res["devices"][0]["problems"][0])
+
+    def test_proof_py_end_to_end(self):
+        out = os.path.join(self.tmp, "PROOF.md")
+        r = subprocess.run([sys.executable, os.path.join(SCRIPTS, "proof.py"), "--url", f"http://127.0.0.1:{self.port}/buggy.html",
+                            "--devices", "iphone-15,desktop", "--claim", "[devices] the page fits on a phone", "--out", out],
+                           capture_output=True, text=True, timeout=180)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        with open(out, encoding="utf-8") as f:
+            md = f.read()
+        self.assertIn("### FAILED: the page fits on a phone", md)
+        self.assertIn("wider than", md)
+
+
+if __name__ == "__main__":
+    unittest.main()

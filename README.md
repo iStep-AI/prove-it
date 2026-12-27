@@ -1,0 +1,122 @@
+# iStep Prove It
+
+**Your coding agent can't say "done" until it shows proof.** Free skill by [iStep](https://istep.dev) for Claude Code, OpenClaw and any agent that reads `SKILL.md`.
+
+![One run on https://istep.dev: six device sizes side by side, each with HTTP status, JS errors, overflow and tap-target counts](assets/demo.png)
+
+*A real run on istep.dev: iPhone 15, iPhone 15 Pro Max, iPad portrait and landscape, Pixel 7 and a 1440px desktop in one contact sheet. All six loaded, with warnings (small tap targets, one blocked third-party script).*
+
+Agents constantly report success they never checked. "QA passed", while the main button went to the wrong step. "It works", on an app nobody opened below iPad size. This skill makes the agent collect evidence first and write `PROOF.md`:
+
+- the tests it ran, with the real command, exit code and last lines (and a warning when the suite "passed" without running a single test)
+- the live page opened on phone, tablet and desktop sizes, with screenshots
+- HTTP status, console errors, failed requests, broken links
+- horizontal overflow (page wider than the screen = broken mobile layout), elements cut off at the edge, taps under 44px
+- proof that the text you just changed is really on the page
+- every claim marked **VERIFIED**, **NOT VERIFIED** or **FAILED**, and a list of what was never checked
+
+## Before / after
+
+Same bakery page, with one 1200px-wide banner:
+
+![contact sheet of a page that overflows on every phone and tablet but not desktop](docs/examples/buggy-page-contact-sheet.png)
+
+Without the skill: "Done! The page is responsive." With it, [PROOF.md](docs/examples/PROOF-buggy-page.md) says:
+
+```
+FAILED   the bakery page fits on a phone and a tablet   [D1]
+  page is 863px wider than the 393px screen (horizontal scroll)
+  1 element(s) cut off at the right edge: div.promo (1240px wide)
+VERIFIED the Order now button is on the page            [X1]
+FAILED   every link on the page works                   [L1]   (404 /missing-page.html)
+```
+
+A passing report looks like [this one for istep.dev](docs/examples/PROOF-istep-dev.md). Note the last claim in it ("fully accessible and has perfect SEO"): nothing in the evidence proves it, so it stays NOT VERIFIED.
+
+## Install
+
+**Claude Code**
+
+```
+/plugin marketplace add iStep-AI/prove-it
+/plugin install prove-it@istep-prove-it
+```
+
+**Claude.ai** (Pro, Max, Team, Enterprise; code execution on): download `prove-it.zip` from the [latest release](https://github.com/iStep-AI/prove-it/releases/latest), then Settings, Capabilities, Skills, Upload skill.
+
+**OpenClaw / ClawHub**
+
+```
+clawhub install @istep/prove-it
+```
+
+**Any agent that reads SKILL.md** (Cursor, Codex, Gemini CLI and others)
+
+```
+npx skills add iStep-AI/prove-it
+```
+
+Or copy `skills/prove-it/` into your skills folder by hand.
+
+**Needs:** `python3` (3.9+) and `node` (18+). Device checks also need Playwright:
+
+```
+npm i -D playwright && npx playwright install chromium
+```
+
+(about 150 MB, once). Already have Playwright somewhere else? Set `PLAYWRIGHT_PATH=/path/to/node_modules/playwright`. Without it, the skill still runs tests and writes PROOF.md, and says plainly that device claims are NOT VERIFIED.
+
+## Use it
+
+Just work normally. The skill fires on "is it done", "verify", "did it work", "ship it", "check on mobile", and before the agent reports UI or web work complete. Try: *"I fixed the header on mobile. Is it done?"*
+
+By hand:
+
+```
+python3 skills/prove-it/scripts/proof.py \
+  --test "npm test" \
+  --url https://preview.example.com --expect-text "Free delivery" --links \
+  --claim "[tests] the discount maths is correct" \
+  --claim "[devices] the checkout page fits on phones and tablets" \
+  --claim "[text] the Free delivery banner is on the page" \
+  --out PROOF.md
+```
+
+Or only the device check:
+
+```
+node skills/prove-it/scripts/device_check.cjs https://example.com --out ./proof --links
+```
+
+Exit codes (`proof.py`): `0` all verified, `1` something failed, `3` something still unproven, `2` bad usage. Put it in CI and a "done" with no evidence turns the build red.
+
+## How it decides
+
+- **Tagged claims** (`[tests]`, `[devices]`, `[text]`, `[links]`) need exactly that evidence.
+- **Untagged claims** need the evidence their own words name ("mobile layout", "tests pass", "headline says", "links work"). A claim like "it works" or "fully accessible" names nothing, so it can never be VERIFIED. No evidence, no VERIFIED: the report refuses to print it.
+- A test run with exit code 0 that ran zero tests counts as nothing.
+- Failures on your own origin fail a device. Failures on other sites' files (analytics, ads) are warnings.
+- Mobile browsers widen the layout to fit wide content, so `window.innerWidth` hides overflow. The check compares the page to the device's real width instead.
+- Elements in swipe rows and clipped marquees that fit the screen are not "cut off".
+
+## Privacy
+
+Everything runs on your machine. Tests run as you typed them. `device_check` opens only the URLs you give it (plus, with `--links`, the same-origin links it finds there; add `--external-links` and it also sends a plain GET to links on other sites), in a local headless Chromium. Nothing is sent to iStep or any third party. A `--header` value (for a protected preview) is sent only to the origin of the URL you gave, never to other sites the page loads from or links to, including after redirects. `proof.py` hands header values to `device_check` through the `PROVEIT_HEADERS` environment variable, not the command line, so they do not show up in the process list. Test output in PROOF.md has obvious tokens and secrets redacted, but read it before pasting it publicly.
+
+## Honest limits
+
+- Chromium emulation, not real iOS Safari or Android Chrome.
+- Loads pages; it does not log in or click through flows. The skill tells the agent to click the thing it changed with a browser tool. Use `--header` for token-protected previews.
+- It measures layout and errors. It cannot judge whether a design looks good: the agent has to look at the screenshots, and `--saw` records what it saw.
+- Windows is best effort (untested).
+- Tap target and cut-off detection are heuristics; `--strict` makes small taps fail.
+
+## Tests
+
+```
+python3 -m unittest discover tests
+```
+
+Offline unit tests for the evidence and claim logic. The browser integration tests run only when Playwright is available and skip cleanly otherwise (`PLAYWRIGHT_PATH=... python3 -m unittest discover tests` to include them).
+
+MIT licensed. Built by [iStep](https://istep.dev), a Charleston, SC team that builds AI agents that do real work. Want iStep to set this up for your team? https://istep.dev/book?ref=istep-prove-it
