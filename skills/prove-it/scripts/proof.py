@@ -14,13 +14,16 @@ import datetime as _dt
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
 import sys
 import time
+import uuid
 
-VERSION = "0.1.4"
+VERSION = "0.1.5"
+DEFAULT_MAX_AGE_MIN = 60
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_DEVICE_SCRIPT = os.path.join(HERE, "device_check.cjs")
 
@@ -43,12 +46,16 @@ EMPTY_TEST_PATTERNS = [
 _EMPTY_RE = [re.compile(p, re.I | re.M) for p in EMPTY_TEST_PATTERNS]
 # Exit code 0 is not enough: the output must also SHOW that tests ran and passed. A command like `true` or `echo ok`
 # exits 0 and proves nothing.
+# A build that succeeds says nothing about tests ("BUILD SUCCESS" also prints when tests were skipped or absent), so
+# build-only markers are NOT pass signals. Each runner must print a count of tests that really passed.
 PASS_SIGNAL_PATTERNS = [
     r"\bRan [1-9]\d* tests?\b", r"\b[1-9]\d*\s+(?:tests?\s+|specs?\s+|examples?\s+|checks?\s+|assertions?\s+)?(?:passed|passing)\b",
-    r"\btest result:\s*ok\b", r"^ok\s+\S+\s+[\d.]+s\b", r"^#\s*pass\s+[1-9]", r"\bTests?:\s+.*\b[1-9]\d*\s+passed\b",
-    r"^\s*PASS\s+\S+", r"\bBUILD SUCCESS", r"\bAll\s+[1-9]\d*\s+tests?\s+passed\b"
+    r"\btest result:\s*ok\.\s*[1-9]\d* passed", r"^ok\s+\S+\s+[\d.]+s\b", r"^#\s*pass\s+[1-9]", r"\bTests?:\s+.*\b[1-9]\d*\s+passed\b",
+    r"^\s*PASS\s+\S+", r"\bAll\s+[1-9]\d*\s+tests?\s+passed\b"
 ]
 _PASS_RE = [re.compile(p, re.M) for p in PASS_SIGNAL_PATTERNS]
+# Maven/Surefire: "Tests run: 5, Failures: 0, Errors: 0, Skipped: 5" ran nothing. Counts only when run > skipped.
+_MAVEN_RE = re.compile(r"Tests run:\s*(\d+),\s*Failures:\s*0,\s*Errors:\s*0(?:,\s*Skipped:\s*(\d+))?")
 # Exit code 0 but the output reports failures (for example `pytest || true`): that is a failed run.
 FAIL_SIGNAL_PATTERNS = [r"\b[1-9]\d*\s+(?:tests?\s+)?(?:failed|failing|failures?)\b", r"\bFAILED\s*\((?:failures|errors)=",
                         r"\bfailures=[1-9]", r"^FAIL\s+\S+", r"\bTest Suites?:\s+.*\b[1-9]\d*\s+failed\b"]
@@ -81,8 +88,9 @@ def classify_test(exit_code, output: str, timed_out: bool = False):
     for rx in _FAIL_RE:
         if rx.search(output or ""):
             return "failed", "exit code 0 but the output reports failing tests"
-    if not any(rx.search(output or "") for rx in _PASS_RE):
-        return "empty", "exit code 0 but the output shows no passing test results (not proof that tests ran)"
+    maven_ok = any(int(m.group(1)) - int(m.group(2) or 0) > 0 for m in _MAVEN_RE.finditer(output or ""))
+    if not maven_ok and not any(rx.search(output or "") for rx in _PASS_RE):
+        return "empty", "exit code 0 but the output shows no recognizable passing-test summary (not proof that tests ran)"
     return "passed", "exit code 0 and the output shows passing tests"
 
 
@@ -91,11 +99,31 @@ def tail_lines(output: str, n: int = 15, width: int = 240):
     return [ln[:width] for ln in lines[-n:]]
 
 
-def run_test(cmd: str, cwd=None, timeout: int = 600):
+def split_command(cmd: str, allow_shell: bool = False):
+    """Turn a test command into an argv list. Shell syntax (&&, |, ;, >, $VAR=..., $(...)) is refused unless the
+    caller passed --shell, so a command is never handed to a shell by accident. Returns (argv, use_shell)."""
+    if not (cmd or "").strip():
+        raise ProofError("empty --test command")
+    if allow_shell:
+        return cmd, True
+    lex = shlex.shlex(cmd, posix=(os.name != "nt"), punctuation_chars=True)
+    lex.whitespace_split = True
+    try:
+        argv = list(lex)
+    except ValueError as e:
+        raise ProofError(f"cannot parse --test command ({e}); use --shell if it needs shell syntax")
+    syntax = [t for t in argv if t and all(c in "();<>|&" for c in t)]
+    if syntax or "`" in cmd or "$(" in cmd or (argv and re.match(r"^[A-Za-z_]\w*=", argv[0])):
+        raise ProofError(f"--test command {redact(cmd)!r} uses shell syntax; run one plain command, or pass --shell to allow it")
+    return argv, False
+
+
+def run_test(cmd: str, cwd=None, timeout: int = 600, shell: bool = False):
     start = time.time()
     timed_out = False
+    argv, use_shell = split_command(cmd, shell)
     try:
-        proc = subprocess.Popen(cmd, shell=True, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        proc = subprocess.Popen(argv, shell=use_shell, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 text=True, errors="replace", start_new_session=(os.name != "nt"))
         try:
             out, _ = proc.communicate(timeout=timeout)
@@ -130,6 +158,62 @@ def parse_device_results(data) -> dict:
         devices.append(d)
     return {"url": data["url"], "devices": devices, "links": data.get("links"), "sheet": data.get("contactSheet"),
             "generatedAt": data.get("generatedAt", "")}
+
+
+def parse_time(text):
+    """ISO-8601 timestamp (as written by device_check.cjs) -> aware datetime, or None."""
+    if not isinstance(text, str) or not text:
+        return None
+    try:
+        t = _dt.datetime.fromisoformat(text.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=_dt.timezone.utc)
+
+
+def git_state(cwd):
+    """(full HEAD sha or None, dirty bool) for the code under test. (None, False) outside a git repo."""
+    try:
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=cwd, capture_output=True, text=True, timeout=10)
+        if head.returncode != 0:
+            return None, False
+        dirty = subprocess.run(["git", "status", "--porcelain"], cwd=cwd, capture_output=True, text=True, timeout=10)
+        return head.stdout.strip(), bool(dirty.stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        return None, False
+
+
+def check_results_fresh(data, targets, head=None, dirty=False, now=None, max_age_min=DEFAULT_MAX_AGE_MIN):
+    """Refuse a device_check results.json that cannot be proof of the code and page being checked NOW.
+
+    It must carry its own timestamp, be recent (not older than max_age_min, not from the future), be about one of the
+    target URLs, and, when the code is in git, have been recorded at the current HEAD. Raises ProofError."""
+    if not isinstance(data, dict):
+        raise ProofError("not a device_check results.json")
+    now = now or _dt.datetime.now(_dt.timezone.utc)
+    made = parse_time(data.get("generatedAt"))
+    if made is None:
+        raise ProofError("refused: the results have no readable generatedAt timestamp, so they cannot be shown to be current")
+    age_min = (now - made).total_seconds() / 60
+    if age_min < -5:
+        raise ProofError("refused: the results are timestamped in the future")
+    if age_min > max_age_min:
+        raise ProofError(f"refused: the results are {int(age_min)} minutes old (limit {max_age_min}); re-run the page check")
+    if not targets:
+        raise ProofError("refused: say which page these results are for (--target-url URL, or --url URL), so they cannot "
+                         "be used for another page")
+    have = _norm_url(str(data.get("url", "")))
+    if have not in [_norm_url(t) for t in targets]:
+        raise ProofError(f"refused: the results are for {data.get('url')}, not the target page ({', '.join(targets)})")
+    if head:
+        sha = str(data.get("gitSha") or "")
+        if len(sha) < 7:
+            raise ProofError("refused: the results do not record the code version they were taken at. Re-run the page check "
+                             "(proof.py --url does this), or add --git-sha \"$(git rev-parse HEAD)\" to device_check.cjs")
+        if not (head.startswith(sha) or sha.startswith(head)):
+            raise ProofError(f"refused: the results were taken at commit {sha[:10]} but the code is now at {head[:10]}")
+        if dirty and data.get("gitDirty") is not True:
+            raise ProofError("refused: the code has uncommitted changes that were not present when the results were taken")
 
 
 def _is_text_problem(p: str) -> bool:
@@ -203,15 +287,24 @@ def child_env(environ=None) -> dict:
     return {k: v for k, v in (environ if environ is not None else os.environ).items() if _ENV_KEEP.match(k)}
 
 
-def run_device_check(spec: dict, out_dir: str, script: str, node: str, devices=None, links=False, extra=None):
-    """Run device_check.cjs for one URL spec. Returns (evidence list, error string or None)."""
+def run_device_check(spec: dict, out_dir: str, script: str, node: str, devices=None, links=False, extra=None,
+                     cwd=None, git=(None, False)):
+    """Run device_check.cjs for one URL spec. Returns (evidence list, error string or None).
+
+    Every run gets its own new output folder and a one-time run id that the checker must write into results.json, so a
+    results file left over from an earlier run is never mistaken for this run's."""
     node_bin = shutil.which(node) or None
     if not node_bin:
         return [], f"'{node}' not found on PATH: device checks need Node.js"
     if not os.path.isfile(script):
         return [], f"device_check script not found: {script}"
+    run_id = uuid.uuid4().hex
+    started = _dt.datetime.now(_dt.timezone.utc)
+    out_dir = f"{out_dir}-{run_id[:8]}"
     os.makedirs(out_dir, exist_ok=True)
-    cmd = [node_bin, script, spec["url"], "--out", out_dir]
+    cmd = [node_bin, script, spec["url"], "--out", out_dir, "--run-id", run_id]
+    if git[0]:
+        cmd += ["--git-sha", git[0]] + (["--git-dirty"] if git[1] else [])
     # Header values go to node through the environment, not argv (argv shows up in `ps`).
     hdrs = {}
     for h in spec.get("headers", []):
@@ -229,13 +322,22 @@ def run_device_check(spec: dict, out_dir: str, script: str, node: str, devices=N
     if links:
         cmd += ["--links"]
     cmd += extra or []
-    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", env=env)
+    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", env=env, cwd=cwd)
     res_path = os.path.join(out_dir, "results.json")
-    if p.returncode == 2 or not os.path.isfile(res_path):
-        return [], "device_check could not run: " + redact(" ".join(tail_lines(p.stdout, 4)))
+    # Only the documented result-producing exit codes count: 0 (no device failed) and 1 (a device failed).
+    if p.returncode not in (0, 1) or not os.path.isfile(res_path):
+        return [], f"device_check could not run (exit {p.returncode}): " + redact(" ".join(tail_lines(p.stdout, 4)))
     try:
         with open(res_path, encoding="utf-8") as f:
-            return evidence_from_results(json.load(f), "D", base_dir=out_dir), None
+            data = json.load(f)
+        made = parse_time(data.get("generatedAt")) if isinstance(data, dict) else None
+        if not isinstance(data, dict) or data.get("runId") != run_id:
+            return [], "device_check results do not belong to this run (run id mismatch); not used as evidence"
+        if _norm_url(str(data.get("url", ""))) != _norm_url(spec["url"]):
+            return [], f"device_check results are for {data.get('url')}, not {spec['url']}; not used as evidence"
+        if made is None or made < started - _dt.timedelta(seconds=5):
+            return [], "device_check results are older than this run; not used as evidence"
+        return evidence_from_results(data, "D", base_dir=out_dir), None
     except (ValueError, ProofError) as e:
         return [], f"device_check results unreadable: {e}"
 
@@ -363,10 +465,9 @@ def overall_verdict(claims: list, evidence: list) -> str:
     # Any single device that failed fails the whole report, whatever the evidence summary says.
     if any(d.get("verdict") == "fail" for e in evidence if e["kind"] == "devices" for d in e.get("devices", [])):
         return FAILED
-    if not evidence or any(c["verdict"] == NOT_VERIFIED for c in claims) or any(e["status"] == "empty" for e in evidence):
+    # Nothing claimed means nothing is verified: evidence alone is never a VERIFIED report.
+    if not claims or not evidence or any(c["verdict"] == NOT_VERIFIED for c in claims) or any(e["status"] == "empty" for e in evidence):
         return NOT_VERIFIED
-    if not claims:
-        return VERIFIED  # evidence only, all of it passed
     return VERIFIED
 
 
@@ -437,14 +538,14 @@ def render_markdown(report: dict, out_dir: str) -> str:
             a(f"- Why: {c['reason']}")
             a("")
     else:
-        a("No claims were passed (--claim). Evidence below stands on its own.")
+        a("No claims were passed (--claim), so nothing is VERIFIED. The evidence below is unclaimed: say what it proves.")
         a("")
     tests = [e for e in report["evidence"] if e["kind"] == "tests"]
     if tests:
         a("## Tests run")
         a("")
         for e in tests:
-            label = {"passed": "PASSED", "failed": "FAILED", "empty": "NOTHING RAN", "timeout": "TIMED OUT"}[e["status"]]
+            label = {"passed": "PASSED", "failed": "FAILED", "empty": "NOT PROVEN (no passing-test summary)", "timeout": "TIMED OUT"}[e["status"]]
             a(f"### {e['id']}: {label}")
             a(f"- Command: `{e['command']}`")
             a(f"- Exit code: {e['exit_code']} ({e['reason']}), {e['seconds']}s, in `{e['cwd']}`")
@@ -541,10 +642,13 @@ def build_parser():
     p.add_argument("--test", action="append", default=[], metavar="CMD", help="test command to run and record (repeatable)")
     p.add_argument("--test-timeout", type=int, default=600, metavar="SEC")
     p.add_argument("--cwd", default=None, help="directory to run test commands in (default: current)")
+    p.add_argument("--shell", action="store_true", help="run --test commands through the shell (pipes, &&, VAR=x). Default: one plain command, no shell")
     p.add_argument("--url", action=_UrlAction, dest="urls", default=None, metavar="URL", help="page to open on all devices (repeatable)")
     p.add_argument("--expect-text", action=_PerUrl, dest="expect", metavar="TEXT", help="text that must be on the preceding --url")
     p.add_argument("--header", action=_PerUrl, dest="headers", metavar="K:V", help="request header for the preceding --url")
-    p.add_argument("--results", action="append", default=[], metavar="FILE", help="use an existing device_check results.json instead of running one")
+    p.add_argument("--results", action="append", default=[], metavar="FILE", help="use a recent device_check results.json instead of running one. Refused if older than --max-age, for another page than the target, or taken at another commit")
+    p.add_argument("--target-url", action="append", default=[], metavar="URL", help="the page a --results file must be about (repeatable; each --url also counts)")
+    p.add_argument("--max-age", type=int, default=DEFAULT_MAX_AGE_MIN, metavar="MIN", help=f"oldest accepted --results, in minutes (default {DEFAULT_MAX_AGE_MIN})")
     p.add_argument("--devices", default=None, help="device list passed to device_check (default all)")
     p.add_argument("--links", action="store_true", help="also check same-origin links on each --url")
     p.add_argument("--saw", action="append", default=[], metavar="TEXT", help="what you saw in the screenshots (repeatable)")
@@ -573,21 +677,32 @@ def main(argv=None) -> int:
     work_dir = os.path.abspath(args.dir) if args.dir else os.path.join(out_dir, "proof")
     evidence, errors = [], []
 
+    try:  # refuse shell syntax before running anything
+        for cmd in args.test:
+            split_command(cmd, args.shell)
+    except ProofError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    code_dir = args.cwd or os.getcwd()
+    git = git_state(code_dir)
     for cmd in args.test:
         print(f"running: {redact(cmd)}", file=sys.stderr)
-        evidence.append(run_test(cmd, cwd=args.cwd, timeout=args.test_timeout))
+        evidence.append(run_test(cmd, cwd=args.cwd, timeout=args.test_timeout, shell=args.shell))
 
     for i, spec in enumerate(args.urls or [], 1):
         print(f"device check: {spec['url']}", file=sys.stderr)
         ev, err = run_device_check(spec, os.path.join(work_dir, f"device-check-{i}"), args.device_script, args.node,
-                                   devices=args.devices, links=args.links)
+                                   devices=args.devices, links=args.links, cwd=code_dir, git=git)
         evidence += ev
         if err:
             errors.append(f"{spec['url']}: {err}")
+    targets = [s["url"] for s in (args.urls or [])] + list(args.target_url)
     for path in args.results:
         try:
             with open(path, encoding="utf-8") as f:
-                evidence += evidence_from_results(json.load(f), "D", base_dir=os.path.dirname(os.path.abspath(path)))
+                data = json.load(f)
+            check_results_fresh(data, targets, head=git[0], dirty=git[1], max_age_min=args.max_age)
+            evidence += evidence_from_results(data, "D", base_dir=os.path.dirname(os.path.abspath(path)))
         except (OSError, ValueError, ProofError) as e:
             errors.append(f"{path}: {e}")
 

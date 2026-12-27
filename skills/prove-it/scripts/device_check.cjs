@@ -8,11 +8,11 @@
 const fs = require('fs');
 const path = require('path');
 
-const VERSION = '0.1.4';
+const VERSION = '0.1.5';
 const PLAYWRIGHT_VERSION = '1.62.1';
 const INSTALL_HELP =
   'Playwright is not installed.\n' +
-  `  Install it:   npm i -D playwright@${PLAYWRIGHT_VERSION} && npx playwright@${PLAYWRIGHT_VERSION} install chromium\n` +
+  '  Install it:   npm i -D playwright@1.62.1 && npx playwright@1.62.1 install chromium\n' +
   '  Or point at an existing copy: PLAYWRIGHT_PATH=/path/to/node_modules/playwright node device_check.cjs <url>';
 
 const HELP = `device_check.cjs ${VERSION}: check a live page on phone, tablet and desktop.
@@ -34,6 +34,9 @@ Options:
   --wait MS           Extra wait after load for intros and late scripts (default 3000).
   --no-scroll         Do not scroll the page once before measuring (default: scroll so lazy content renders).
   --timeout MS        Navigation timeout (default 30000).
+  --run-id ID         Write this id into results.json (proof.py uses it to prove the results belong to its own run).
+  --git-sha SHA       Record the code version the page was checked at (add --git-dirty if the tree had uncommitted changes).
+                      proof.py --results refuses results that do not match the current commit.
   --strict            Tap targets under 44px and off-screen elements on desktop become FAIL (default: warn).
   --no-sheet          Skip the contact sheet image.
   --sheet-from FILE   Rebuild contact-sheet.png from an earlier results.json and its screenshots (no page is loaded).
@@ -74,6 +77,9 @@ function parseArgs(argv) {
     else if (a === '--wait') { o.wait = parseInt(need(i++, a), 10); }
     else if (a === '--timeout') { o.timeout = parseInt(need(i++, a), 10); }
     else if (a === '--strict') { o.strict = true; }
+    else if (a === '--run-id') { o.runId = need(i++, a); }
+    else if (a === '--git-sha') { o.gitSha = need(i++, a); }
+    else if (a === '--git-dirty') { o.gitDirty = true; }
     else if (a === '--sheet-from') { o.sheetFrom = need(i++, a); }
     else if (a === '--no-scroll') { o.scroll = false; }
     else if (a === '--no-sheet') { o.sheet = false; }
@@ -462,10 +468,10 @@ async function main() {
 
   let browser;
   try { browser = await pw.chromium.launch(); } catch (e) {
-    console.error('Could not start Chromium: ' + String(e.message).split('\n')[0] + `\n  Run: npx playwright@${PLAYWRIGHT_VERSION} install chromium`);
+    console.error('Could not start Chromium: ' + String(e.message).split('\n')[0] + '\n  Run: npx playwright@1.62.1 install chromium');
     return 2;
   }
-  const results = { tool: 'prove-it/device_check', version: VERSION, url: opts.url, generatedAt: new Date().toISOString(), devices: [], links: null, summary: null, contactSheet: null };
+  const results = { tool: 'prove-it/device_check', version: VERSION, url: opts.url, generatedAt: new Date().toISOString(), runId: opts.runId || null, gitSha: opts.gitSha || null, gitDirty: !!opts.gitDirty, devices: [], links: null, summary: null, contactSheet: null };
   try {
     for (const id of opts.devices) {
       results.devices.push(await checkDevice(pw, browser, id, opts.url, opts));

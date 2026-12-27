@@ -6,6 +6,8 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
+import datetime
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "skills", "prove-it", "scripts"))
@@ -28,6 +30,14 @@ def results(devs=None, links=None, url="https://example.test/"):
          "summary": {}, "contactSheet": "contact-sheet.png"}
     if links is not None:
         r["links"] = links
+    return r
+
+
+def fresh(r, minutes_ago=1, sha=None, dirty=False):
+    """Stamp a results dict as just taken (the shape device_check.cjs 0.1.5 writes)."""
+    t = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=minutes_ago)
+    r["generatedAt"] = t.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    r["gitSha"], r["gitDirty"] = sha, dirty
     return r
 
 
@@ -296,7 +306,8 @@ class OverallAndRenderTests(unittest.TestCase):
     def test_overall(self):
         passed = with_ids([{"kind": "tests", "status": "passed", "reason": "r"}])
         failed = with_ids([{"kind": "tests", "status": "failed", "reason": "r"}])
-        self.assertEqual(proof.overall_verdict([], passed), proof.VERIFIED)
+        # evidence with no claim is never VERIFIED (0.1.5): nothing was claimed, so nothing is proven
+        self.assertEqual(proof.overall_verdict([], passed), proof.NOT_VERIFIED)
         self.assertEqual(proof.overall_verdict([], failed), proof.FAILED)
         self.assertEqual(proof.overall_verdict([], []), proof.NOT_VERIFIED)
         # a FAILED evidence item fails the report even when the claim was scoped to something else
@@ -372,10 +383,11 @@ class CliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             rp = os.path.join(d, "results.json")
             with open(rp, "w") as f:
-                json.dump(results(), f)
+                json.dump(fresh(results()), f)
             out = os.path.join(d, "PROOF.md")
             ok = f'"{sys.executable}" -c "print(\'Ran 2 tests\')"'
-            code, stdout, _ = self.run_main(["--test", ok, "--results", rp, "--claim", "the mobile layout works and the tests pass", "--saw", "hero fine", "--out", out])
+            with mock.patch.object(proof, "git_state", return_value=(None, False)):
+                code, stdout, _ = self.run_main(["--test", ok, "--results", rp, "--target-url", "https://example.test/", "--claim", "the mobile layout works and the tests pass", "--saw", "hero fine", "--out", out])
             self.assertEqual(code, 0, stdout)
             md = read(out)
             self.assertIn("VERIFIED: the mobile layout works and the tests pass", md)
@@ -418,6 +430,215 @@ class CliTests(unittest.TestCase):
     def test_url_options_bind_to_the_preceding_url(self):
         ns = proof.build_parser().parse_args(["--url", "https://a.test", "--expect-text", "A", "--url", "https://b.test", "--expect-text", "B", "--header", "x:y"])
         self.assertEqual([(u["url"], u["expect"], u["headers"]) for u in ns.urls], [("https://a.test", ["A"], []), ("https://b.test", ["B"], ["x:y"])])
+
+
+class BuildOnlySuccessTests(unittest.TestCase):
+    """0.1.5: a green build is not a passing test. Each runner must show a count of tests that really passed."""
+
+    def test_build_success_without_tests_is_not_proof(self):
+        for out in ["[INFO] BUILD SUCCESS\n[INFO] Total time: 2 s", "BUILD SUCCESSFUL in 3s\n2 actionable tasks: 2 executed",
+                    "[INFO] Tests run: 0, Failures: 0, Errors: 0, Skipped: 0\n[INFO] BUILD SUCCESS",
+                    "[INFO] Tests run: 5, Failures: 0, Errors: 0, Skipped: 5\n[INFO] BUILD SUCCESS",
+                    "test result: ok. 0 passed; 0 failed; 0 ignored", "Done in 1.2s", "all good"]:
+            self.assertEqual(proof.classify_test(0, out)[0], "empty", out)
+
+    def test_runners_that_show_passing_tests_still_pass(self):
+        for out in ["[INFO] Tests run: 5, Failures: 0, Errors: 0, Skipped: 1\n[INFO] BUILD SUCCESS",
+                    "test result: ok. 4 passed; 0 failed; 0 ignored", "Tests:       2 skipped, 8 passed, 10 total",
+                    "ok  \texample.com/pkg\t0.123s", " PASS  src/a.test.js", "# pass 3"]:
+            self.assertEqual(proof.classify_test(0, out)[0], "passed", out)
+
+    def test_custom_runner_with_no_recognizable_summary_is_not_verified(self):
+        r = proof.run_test(f'"{sys.executable}" -c "print(\'all checks complete, looks fine\')"')
+        self.assertEqual((r["status"], r["exit_code"]), ("empty", 0))
+        ev = with_ids([r])
+        c = proof.judge_claim("[tests] the suite passes", ev)
+        self.assertEqual(c["verdict"], proof.NOT_VERIFIED)
+        self.assertEqual(proof.overall_verdict([c], ev), proof.NOT_VERIFIED)
+        self.assertEqual(proof.exit_code_for(proof.overall_verdict([c], ev)), 3)
+
+
+class NoClaimIsNotVerifiedTests(unittest.TestCase):
+    def test_report_with_no_claim_is_never_verified(self):
+        ev = with_ids([{"kind": "tests", "status": "passed", "reason": "r"}] + proof.evidence_from_results(fresh(results()), "D"))
+        self.assertEqual(proof.overall_verdict([], ev), proof.NOT_VERIFIED)
+
+    def test_cli_without_claim_exits_3_and_says_so(self):
+        with tempfile.TemporaryDirectory() as d:
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = proof.main(["--test", f'"{sys.executable}" -c "print(\'Ran 2 tests\')"', "--out", os.path.join(d, "P.md")])
+            self.assertEqual(code, 3)
+            md = read(os.path.join(d, "P.md"))
+            self.assertIn("# PROOF: NOT VERIFIED", md)
+            self.assertIn("nothing is VERIFIED", md)
+
+
+class StaleResultsTests(unittest.TestCase):
+    URL = "https://example.test/"
+    HEAD = "a" * 40
+
+    def ok(self, data, **kw):
+        kw.setdefault("targets", [self.URL])
+        kw.setdefault("head", None)
+        proof.check_results_fresh(data, **kw)
+
+    def refused(self, data, text, **kw):
+        with self.assertRaises(proof.ProofError) as cm:
+            self.ok(data, **kw)
+        self.assertIn(text, str(cm.exception))
+
+    def test_recent_results_for_the_target_pass(self):
+        self.ok(fresh(results()))
+
+    def test_old_results_are_refused(self):
+        self.refused(fresh(results(), minutes_ago=61), "61 minutes old")
+        self.ok(fresh(results(), minutes_ago=61), max_age_min=120)
+
+    def test_missing_or_garbled_or_future_timestamp_is_refused(self):
+        r = fresh(results())
+        del r["generatedAt"]
+        self.refused(r, "no readable generatedAt")
+        r["generatedAt"] = "yesterday"
+        self.refused(r, "no readable generatedAt")
+        self.refused(fresh(results(), minutes_ago=-120), "future")
+
+    def test_results_for_another_page_are_refused(self):
+        self.refused(fresh(results(url="https://other.test/")), "not the target page")
+
+    def test_results_need_a_stated_target(self):
+        self.refused(fresh(results()), "say which page", targets=[])
+
+    def test_results_must_match_current_commit(self):
+        self.ok(fresh(results(), sha=self.HEAD), head=self.HEAD)
+        self.ok(fresh(results(), sha=self.HEAD[:10]), head=self.HEAD)
+        self.refused(fresh(results(), sha="b" * 40), "taken at commit", head=self.HEAD)
+        self.refused(fresh(results()), "do not record the code version", head=self.HEAD)
+
+    def test_clean_results_do_not_vouch_for_a_dirty_tree(self):
+        self.refused(fresh(results(), sha=self.HEAD, dirty=False), "uncommitted changes", head=self.HEAD, dirty=True)
+        self.ok(fresh(results(), sha=self.HEAD, dirty=True), head=self.HEAD, dirty=True)
+
+    def test_cli_refuses_stale_results_and_the_claim_stays_not_verified(self):
+        with tempfile.TemporaryDirectory() as d:
+            rp = os.path.join(d, "results.json")
+            write(rp, json.dumps(fresh(results(), minutes_ago=300)))
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(proof, "git_state", return_value=(None, False)), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = proof.main(["--results", rp, "--target-url", self.URL, "--claim", "[devices] the page fits on a phone", "--out", os.path.join(d, "P.md")])
+            self.assertEqual(code, 3)
+            md = read(os.path.join(d, "P.md"))
+            self.assertIn("refused: the results are 300 minutes old", md)
+            self.assertIn("NOT VERIFIED", md)
+            self.assertNotIn("### VERIFIED", md)
+
+    def test_cli_refuses_results_from_another_commit(self):
+        with tempfile.TemporaryDirectory() as d:
+            rp = os.path.join(d, "results.json")
+            write(rp, json.dumps(fresh(results(), sha="b" * 40)))
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(proof, "git_state", return_value=(self.HEAD, False)), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = proof.main(["--results", rp, "--target-url", self.URL, "--claim", "[devices] the page fits on a phone", "--out", os.path.join(d, "P.md")])
+            self.assertEqual(code, 3)
+            self.assertIn("refused: the results were taken at commit", read(os.path.join(d, "P.md")))
+
+
+class FreshRunBindingTests(unittest.TestCase):
+    """A fresh device check only counts if its results carry this run's id, the requested URL and a new timestamp."""
+
+    def run_with(self, results_for_run, returncode=0, url="https://a.test/"):
+        node = sys.executable  # shutil.which needs a real executable; the fake run below never starts it
+        seen = {}
+
+        def fake_run(cmd, **kw):
+            seen["cmd"] = cmd
+            run_id = cmd[cmd.index("--run-id") + 1]
+            out = cmd[cmd.index("--out") + 1]
+            r = results_for_run(run_id)
+            if r is not None:
+                write(os.path.join(out, "results.json"), json.dumps(r))
+            return mock.Mock(returncode=returncode, stdout="")
+
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(proof.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(proof.os.path, "isfile", side_effect=lambda p: True if p.endswith(".cjs") else os.path.exists(p)):
+            ev, err = proof.run_device_check({"url": url, "headers": [], "expect": []}, os.path.join(d, "dc"), "device_check.cjs", node)
+        return ev, err, seen
+
+    def good(self, run_id, **over):
+        r = fresh(results(url="https://a.test/"), minutes_ago=0)
+        r["runId"] = run_id
+        r.update(over)
+        return r
+
+    def test_matching_run_is_accepted_and_uses_a_new_folder_each_time(self):
+        ev, err, seen = self.run_with(lambda rid: self.good(rid))
+        self.assertIsNone(err)
+        self.assertEqual(ev[0]["kind"], "devices")
+        ev2, _, seen2 = self.run_with(lambda rid: self.good(rid))
+        self.assertNotEqual(seen["cmd"][seen["cmd"].index("--out") + 1], seen2["cmd"][seen2["cmd"].index("--out") + 1])
+
+    def test_results_left_over_from_an_earlier_run_are_not_used(self):
+        ev, err, _ = self.run_with(lambda rid: self.good("0" * 32))
+        self.assertEqual(ev, [])
+        self.assertIn("run id mismatch", err)
+        ev, err, _ = self.run_with(lambda rid: self.good(rid, runId=None))
+        self.assertIn("run id mismatch", err)
+
+    def test_old_timestamp_or_wrong_url_is_not_used(self):
+        old = lambda rid: self.good(rid, generatedAt="2020-01-01T00:00:00.000Z")
+        self.assertIn("older than this run", self.run_with(old)[1])
+        other = lambda rid: self.good(rid, url="https://b.test/")
+        self.assertIn("not https://a.test/", self.run_with(other)[1])
+
+    def test_only_exit_codes_0_and_1_produce_evidence(self):
+        for code in (2, 3, -9, 137):
+            ev, err, _ = self.run_with(lambda rid: self.good(rid), returncode=code)
+            self.assertEqual(ev, [], code)
+            self.assertIn("could not run", err)
+        ev, err, _ = self.run_with(lambda rid: self.good(rid), returncode=1)
+        self.assertIsNone(err)
+        ev, err, _ = self.run_with(lambda rid: None)  # no results file at all
+        self.assertIn("could not run", err)
+
+
+class ShellSyntaxTests(unittest.TestCase):
+    def test_plain_commands_run_without_a_shell(self):
+        self.assertEqual(proof.split_command("pytest -q tests/", False), (["pytest", "-q", "tests/"], False))
+        argv, sh = proof.split_command('python3 -c "print(1 + 2)"', False)
+        self.assertEqual((argv, sh), (["python3", "-c", "print(1 + 2)"], False))
+
+    def test_shell_syntax_is_refused_unless_shell_flag(self):
+        for cmd in ["npm test && npm run lint", "pytest | tee out.txt", "pytest; echo done", "pytest > out.txt", "CI=1 npm test",
+                    "pytest $(echo x)", "pytest `echo x`"]:
+            with self.assertRaises(proof.ProofError, msg=cmd):
+                proof.split_command(cmd, False)
+            self.assertEqual(proof.split_command(cmd, True), (cmd, True))
+
+    def test_quoted_metacharacters_are_just_text(self):
+        argv, _ = proof.split_command("pytest -k 'a and b' -m \"x|y\"", False)
+        self.assertEqual(argv, ["pytest", "-k", "a and b", "-m", "x|y"])
+
+    def test_empty_and_unbalanced_are_usage_errors(self):
+        for cmd in ["", "   ", 'echo "unbalanced']:
+            with self.assertRaises(proof.ProofError):
+                proof.split_command(cmd, False)
+
+    def test_command_never_reaches_a_shell_by_default(self):
+        with mock.patch.object(proof.subprocess, "Popen", side_effect=OSError("stop")) as popen:
+            proof.run_test("echo hi")
+        self.assertIs(popen.call_args.kwargs["shell"], False)
+        self.assertEqual(popen.call_args.args[0], ["echo", "hi"])
+
+    def test_cli_refuses_shell_syntax_with_exit_2(self):
+        with tempfile.TemporaryDirectory() as d:
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = proof.main(["--test", "true && echo Ran 3 tests", "--out", os.path.join(d, "P.md")])
+            self.assertEqual(code, 2)
+            self.assertIn("--shell", err.getvalue())
+            self.assertFalse(os.path.exists(os.path.join(d, "P.md")))
 
 
 if __name__ == "__main__":

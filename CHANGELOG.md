@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.5 (2026-12-27)
+- `--results` refuses an old results file: it must carry a readable timestamp (not older than `--max-age`, default 60 minutes), be for a page named with `--target-url` or `--url`, and have been taken at the code's current git commit (a clean check no longer vouches for a tree with uncommitted changes). device_check now records `runId`, `gitSha` and `gitDirty` in results.json.
+- A fresh `--url` check is bound to its own one-time run id in a new output folder, and only device_check exit codes 0 and 1 produce evidence.
+- `BUILD SUCCESS` / `BUILD SUCCESSFUL` no longer counts as passing tests; Maven runs need `Tests run: N` with N above the skipped count; a Rust `test result: ok. 0 passed` is no longer a pass.
+- A report with no `--claim` is NOT VERIFIED (exit 3). A custom test runner with no recognizable pass summary is reported as NOT PROVEN, never VERIFIED.
+- `--test` commands run without a shell. Shell syntax (`&&`, `|`, `;`, `>`, `VAR=x cmd`, `$(...)`) is refused with exit 2 unless you pass `--shell`.
+- Pinned `npx playwright@1.62.1` in every message; SKILL.md frontmatter declares `allowed-tools` scope.
+
 ## 0.1.4 (2026-12-27)
 - Fixed the SKILL.md frontmatter (a colon in the description made the metadata line invalid). No other change.
 

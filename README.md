@@ -94,14 +94,17 @@ Exit codes (`proof.py`): `0` all verified, `1` something failed, `3` something s
 
 - **Tagged claims** (`[tests]`, `[devices]`, `[text]`, `[links]`) need exactly that evidence.
 - **Untagged claims** need the evidence their own words name ("mobile layout", "tests pass", "headline says", "links work"). A claim like "it works" or "fully accessible" names nothing, so it can never be VERIFIED. No evidence, no VERIFIED: the report refuses to print it.
-- A test run with exit code 0 that ran zero tests counts as nothing.
+- A test run with exit code 0 only counts when its output shows passing tests ("Ran 5 tests", "12 passed", `Tests run: 5, Failures: 0`). A green build (`BUILD SUCCESS`), zero tests, all tests skipped, or a custom runner with no recognizable pass summary counts as nothing: NOT VERIFIED.
+- A report with no `--claim` is NOT VERIFIED (exit 3): evidence nobody claimed anything about proves nothing.
+- `--test` runs one plain command with no shell. For `&&`, pipes or `VAR=x cmd`, add `--shell`.
+- `--results FILE` reuses an earlier page check only if it is under an hour old (`--max-age`), is for the page you name (`--target-url`), and was taken at the code's current git commit. Otherwise it is refused and the page claims stay NOT VERIFIED. A fresh `--url` check is bound to its own run id, so a leftover results file from an earlier run is never used.
 - Failures on your own origin fail a device. Failures on other sites' files (analytics, ads) are warnings.
 - Mobile browsers widen the layout to fit wide content, so `window.innerWidth` hides overflow. The check compares the page to the device's real width instead.
 - Elements in swipe rows and clipped marquees that fit the screen are not "cut off".
 
 ## Privacy
 
-Everything runs on your machine. Tests run as you typed them. `device_check` opens only the URLs you give it (plus, with `--links`, the same-origin links it finds there; add `--external-links` and it also sends a plain GET to links on other sites), in a local headless Chromium. Nothing is sent to iStep or any third party. A `--header` value (for a protected preview) is sent only to the origin of the URL you gave, never to other sites the page loads from or links to, including after redirects. `proof.py` hands header values to `device_check` through the `PROVEIT_HEADERS` environment variable, not the command line, so they do not show up in the process list. Test output in PROOF.md has obvious tokens and secrets redacted, but read it before pasting it publicly.
+Everything runs on your machine. Tests run as you typed them (one command, no shell unless you pass `--shell`). `device_check` opens only the URLs you give it (plus, with `--links`, the same-origin links it finds there; add `--external-links` and it also sends a plain GET to links on other sites), in a local headless Chromium. Nothing is sent to iStep or any third party. A `--header` value (for a protected preview) is sent only to the origin of the URL you gave, never to other sites the page loads from or links to, including after redirects. `proof.py` hands header values to `device_check` through the `PROVEIT_HEADERS` environment variable, not the command line, so they do not show up in the process list. Test output in PROOF.md has obvious tokens and secrets redacted, but read it before pasting it publicly.
 
 ## Honest limits
 

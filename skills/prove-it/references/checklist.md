@@ -16,7 +16,7 @@ Read this when the work is not just "a web page changed".
 
 ## Traps that produce false "done"
 
-1. "Tests pass" while the suite ran zero tests, skipped everything, or you changed the tests. `proof.py` catches the zero-tests case only.
+1. "Tests pass" while the suite ran zero tests, skipped everything, or you changed the tests. `proof.py` catches the zero-tests case and a green build with no test count (`BUILD SUCCESS`) only.
 2. Checking one screen size. An app checked only at iPad width was broken on an iPhone.
 3. A page that loads (HTTP 200) with the wrong thing on it. Use `--expect-text` for the words you changed, and click the control.
 4. A preview that is not the build you changed. Confirm the deployed commit or the new text is really there.

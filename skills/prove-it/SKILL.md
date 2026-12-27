@@ -1,6 +1,7 @@
 ---
 name: prove-it
 description: Stops an agent from saying "done", "fixed" or "it works" until it has shown proof. It runs the tests and records the real result, opens the live page on iPhone, iPad, Android and desktop sizes with screenshots, checks console errors, HTTP status, broken links and horizontal overflow, confirms the text you changed is really on the page, and writes PROOF.md that marks every claim VERIFIED, NOT VERIFIED or FAILED, plus what was never checked. Use only for software and web work, when the user asks whether code, a PR, a deploy or a web page is done or working ("is it done", "did it work", "ship it", "prove it", "verify this fix", "check on mobile", "does it look right on my phone", "QA this"), and before you report that any code or UI work is complete. Do not use it for general fact-checking or non-software questions.
+allowed-tools: "Bash(python3 *scripts/proof.py *) Bash(node *scripts/device_check.cjs *)"
 metadata: {"openclaw":{"emoji":"🔎","requires":{"bins":["python3","node"]}}}
 ---
 
@@ -23,7 +24,8 @@ List each thing you are about to say is true, one sentence each, in plain words.
 
 Use the project's own test command. Pass it to `scripts/proof.py` with `--test "<command>"` so the exit code and last lines are recorded.
 
-- A passing exit code with "0 tests ran" is not a pass. `proof.py` marks it NOTHING RAN.
+- A passing exit code is not a pass. The output has to show tests that really passed ("Ran 5 tests", "12 passed", `Tests run: 5, Failures: 0`). "0 tests ran", `BUILD SUCCESS` with no test count, all tests skipped, or a custom runner that prints no recognizable pass summary is NOT PROVEN, so the claim stays NOT VERIFIED. Use a runner that prints a summary.
+- `--test` runs one plain command with no shell. For `&&`, pipes or `VAR=x cmd` pass `--shell` as well (you are then choosing to run it through your shell).
 - Never edit a test, snapshot or threshold to make it pass. If a test fails, fix the code, or report the failure. A test that must change needs its own explanation to the user first.
 - Tests with mocks prove your logic, not the outside service. If the change touches payments, email, AI, shipping or any other API, run one real call (staging or sandbox) and record it, or list it under NOT verified.
 - Do not re-run unchanged code until it goes green. If a test is flaky, say so and show both results.
@@ -71,11 +73,13 @@ Tags: `[tests]`, `[devices]` (alias `[ui]`), `[text]`, `[links]`. A claim with n
 
 Evidence has to match the claim, not just exist:
 - A test run only counts if its output shows tests passing (not just exit code 0). A command that prints nothing, or exits 0 with failures in its output, is NOT VERIFIED or FAILED.
+- A report with no `--claim` is NOT VERIFIED: pass at least one claim.
+- `--results FILE` (an earlier page check) is refused unless it is less than `--max-age` minutes old (default 60), is for the page named with `--target-url`, and was taken at the code's current git commit. Prefer `--url`, which always runs a fresh check.
 - A `[text]` claim must contain the exact words you passed to `--expect-text` (or quote them). Text checked for one sentence cannot vouch for another.
 - A claim that names a URL is only backed by a check of that URL.
 - If any single device fails, the overall result is FAILED, whatever else passed.
 
-Exit codes: 0 all verified, 1 something FAILED, 3 something is still NOT VERIFIED, 2 you used it wrong.
+Exit codes: 0 all verified, 1 something FAILED, 3 something is still NOT VERIFIED (including no claims), 2 you used it wrong.
 
 Read the whole PROOF.md. Warnings (small tap targets, third-party failures) are not failures, but mention the ones that matter.
 
@@ -89,7 +93,7 @@ Read the whole PROOF.md. Warnings (small tap targets, third-party failures) are 
 
 ## What this skill touches
 
-- Runs: the test command you pass with `--test` (a shell command you chose; it runs with your normal environment) (in `--cwd` or the current folder), `python3` for `scripts/proof.py`, and `node` for `scripts/device_check.cjs` (Playwright, headless Chromium).
+- Runs: the test command you pass with `--test` (one command you chose, run without a shell unless you add `--shell`; it runs with your normal environment) (in `--cwd` or the current folder), `git rev-parse` and `git status` to record which commit was checked, `python3` for `scripts/proof.py`, and `node` for `scripts/device_check.cjs` (Playwright, headless Chromium).
 - Network: only the URLs you pass with `--url`, plus what those pages load and, with `--links`, GET requests to links found on them (same site unless you add `--external-links`). No data is sent to iStep or anyone else.
 - Files written: `PROOF.md`, `proof/` (screenshots, `results.json`, `contact-sheet.png`) next to it, and optionally the `--json` file. Nothing else is read or changed. The page checker (node) receives only a short allow-list of environment variables (PATH, HOME, proxy and Playwright settings), not your other secrets. Header values come from `--header` or `PROVEIT_HEADERS` and are never written to the report.
 - Needs `python3` and `node`; Playwright 1.62.1 only for page checks.
@@ -98,6 +102,6 @@ Read the whole PROOF.md. Warnings (small tap targets, third-party failures) are 
 
 - `scripts/device_check.cjs <url> [--header k:v] [--out dir] [--devices list] [--expect-text t] [--links] [--strict]`: page on devices only. Writes `results.json`, screenshots, `contact-sheet.png`. Exit 1 if a device failed.
 - `scripts/device_check.cjs --sheet-from <results.json>`: rebuild the contact sheet from saved screenshots (no page loads).
-- `scripts/proof.py`: everything above plus the report. `--results <results.json>` reuses an earlier device check instead of loading the page again.
+- `scripts/proof.py`: everything above plus the report. `--results <results.json> --target-url <URL>` reuses a recent device check for that page and commit instead of loading the page again.
 - Playwright is found with `require('playwright')`, or from the folder in the `PLAYWRIGHT_PATH` environment variable.
 - More: `references/checklist.md` (what proof each kind of work needs, and the traps).
