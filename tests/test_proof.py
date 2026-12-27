@@ -219,6 +219,64 @@ class ClaimTests(unittest.TestCase):
         self.assertIn("2 device warning", c["reason"])
 
 
+class EvidenceStrictnessTests(unittest.TestCase):
+    """v0.1.1: VERIFIED needs evidence that matches the claim; any failed device fails the whole report."""
+
+    def test_exit_zero_without_test_output_is_not_a_pass(self):
+        for out in ["", "ok", "done", "build finished"]:
+            self.assertEqual(proof.classify_test(0, out)[0], "empty", out)
+
+    def test_pass_signals_from_common_runners(self):
+        for out in ["Ran 12 tests in 0.1s\n\nOK", "5 passed in 0.2s", "Tests:       3 passed, 3 total", "test result: ok. 4 passed",
+                    "ok  \texample.com/pkg\t0.2s", "10 passing", "# tests 4\n# pass 4\n# fail 0"]:
+            self.assertEqual(proof.classify_test(0, out)[0], "passed", out)
+
+    def test_exit_zero_with_failures_in_output_is_failed(self):
+        for out in ["3 passed, 2 failed in 0.3s", "FAILED (failures=1)\nRan 4 tests", "Tests: 1 failed, 3 passed, 4 total"]:
+            self.assertEqual(proof.classify_test(0, out)[0], "failed", out)
+        self.assertEqual(proof.classify_test(0, "10 passing\n0 failing")[0], "passed")
+
+    def test_real_command_that_prints_nothing_is_not_verified(self):
+        r = proof.run_test(f'"{sys.executable}" -c "pass"')
+        self.assertEqual(r["status"], "empty")
+        c = proof.judge_claim("[tests] it works", with_ids([r]))
+        self.assertEqual(c["verdict"], proof.NOT_VERIFIED)
+
+    def test_device_with_fail_verdict_and_no_problems_is_failed(self):
+        ev = proof.evidence_from_results(results([device("iphone", "fail"), device("desktop")]), "D")
+        self.assertEqual(ev[0]["status"], "failed")
+
+    def test_device_with_http_error_or_no_response_cannot_pass(self):
+        for status in (500, None):
+            d = device("iphone")
+            d["status"] = status
+            ev = proof.evidence_from_results(results([d]), "D")
+            self.assertEqual(ev[0]["status"], "failed", status)
+
+    def test_any_failed_device_makes_overall_failed(self):
+        ev = with_ids(proof.evidence_from_results(results([device("iphone", "fail", problems=["HTTP 500"]), device("desktop")]), "D"))
+        # even if someone hands in evidence whose summary says passed, the failed device still fails the report
+        ev[0]["status"] = "passed"
+        self.assertEqual(proof.overall_verdict([], ev), proof.FAILED)
+
+    def test_text_claim_must_match_a_checked_text(self):
+        d = device("desktop", expect=[{"text": "Free delivery", "found": True}])
+        ev = with_ids(proof.evidence_from_results(results([d]), "D"))
+        ok = proof.judge_claim("[text] the Free delivery banner is on the page", ev)
+        self.assertEqual(ok["verdict"], proof.VERIFIED)
+        other = proof.judge_claim("[text] the refund policy is on the page", ev)
+        self.assertEqual(other["verdict"], proof.NOT_VERIFIED)
+        self.assertEqual(other["evidence"], [])
+        self.assertIn("does not contain any checked text", other["reason"])
+
+    def test_page_claim_naming_another_url_is_not_verified(self):
+        ev = with_ids(proof.evidence_from_results(results(url="https://example.test/"), "D"))
+        wrong = proof.judge_claim("[devices] https://other.test/checkout fits on a phone", ev)
+        self.assertEqual(wrong["verdict"], proof.NOT_VERIFIED)
+        right = proof.judge_claim("[devices] https://example.test/ fits on a phone", ev)
+        self.assertEqual(right["verdict"], proof.VERIFIED)
+
+
 class OverallAndRenderTests(unittest.TestCase):
     def report(self, claims, evidence, saw=None):
         return {"overall": proof.overall_verdict(claims, evidence), "generated": "2026-12-26 12:00", "git": None, "claims": claims,

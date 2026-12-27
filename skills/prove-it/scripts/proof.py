@@ -20,7 +20,7 @@ import subprocess
 import sys
 import time
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_DEVICE_SCRIPT = os.path.join(HERE, "device_check.cjs")
 
@@ -41,6 +41,18 @@ EMPTY_TEST_PATTERNS = [
     r"\bno tests collected\b", r"\b0 tests? (passed|run|ran)\b", r"\bNo tests were run\b",
 ]
 _EMPTY_RE = [re.compile(p, re.I | re.M) for p in EMPTY_TEST_PATTERNS]
+# Exit code 0 is not enough: the output must also SHOW that tests ran and passed. A command like `true` or `echo ok`
+# exits 0 and proves nothing.
+PASS_SIGNAL_PATTERNS = [
+    r"\bRan [1-9]\d* tests?\b", r"\b[1-9]\d*\s+(?:tests?\s+|specs?\s+|examples?\s+|checks?\s+|assertions?\s+)?(?:passed|passing)\b",
+    r"\btest result:\s*ok\b", r"^ok\s+\S+\s+[\d.]+s\b", r"^#\s*pass\s+[1-9]", r"\bTests?:\s+.*\b[1-9]\d*\s+passed\b",
+    r"^\s*PASS\s+\S+", r"\bBUILD SUCCESS", r"\bAll\s+[1-9]\d*\s+tests?\s+passed\b"
+]
+_PASS_RE = [re.compile(p, re.M) for p in PASS_SIGNAL_PATTERNS]
+# Exit code 0 but the output reports failures (for example `pytest || true`): that is a failed run.
+FAIL_SIGNAL_PATTERNS = [r"\b[1-9]\d*\s+(?:tests?\s+)?(?:failed|failing|failures?)\b", r"\bFAILED\s*\((?:failures|errors)=",
+                        r"\bfailures=[1-9]", r"^FAIL\s+\S+", r"\bTest Suites?:\s+.*\b[1-9]\d*\s+failed\b"]
+_FAIL_RE = [re.compile(p, re.M) for p in FAIL_SIGNAL_PATTERNS]
 # Keys that look like keys: keep them out of a report that may be pasted into a PR. Built so this file itself
 # stays clean under a "secret grep".
 _SECRET_RE = re.compile(r"\b(?:s" + r"k|p" + r"k|gh[pousr])[-_][A-Za-z0-9_]{16,}|Bearer\s+[A-Za-z0-9._~+/=-]{16,}|"
@@ -66,7 +78,12 @@ def classify_test(exit_code, output: str, timed_out: bool = False):
     for rx in _EMPTY_RE:
         if rx.search(output or ""):
             return "empty", "exit code 0 but the output says no tests ran"
-    return "passed", "exit code 0"
+    for rx in _FAIL_RE:
+        if rx.search(output or ""):
+            return "failed", "exit code 0 but the output reports failing tests"
+    if not any(rx.search(output or "") for rx in _PASS_RE):
+        return "empty", "exit code 0 but the output shows no passing test results (not proof that tests ran)"
+    return "passed", "exit code 0 and the output shows passing tests"
 
 
 def tail_lines(output: str, n: int = 15, width: int = 240):
@@ -119,12 +136,29 @@ def _is_text_problem(p: str) -> bool:
     return p.startswith("expected text not on page")
 
 
+def _device_is_bad(d: dict) -> bool:
+    """A device counts as failed when its verdict is fail for any reason other than a missing expected text (that is
+    judged as its own text evidence), or when its own numbers contradict a pass (no response, HTTP 4xx/5xx, nav error)."""
+    problems = d.get("problems", []) or []
+    non_text = [p for p in problems if not _is_text_problem(p)]
+    if non_text or d.get("navError"):
+        return True
+    status = d.get("status")
+    if not isinstance(status, int) or status >= 400:
+        return True
+    if d.get("verdict") == "fail":
+        # fail with no listed problem, or a text problem the results do not back up with an expectText entry
+        has_text_entries = any(not e.get("found") for e in (d.get("expectText") or []))
+        return not (problems and has_text_entries)
+    return False
+
+
 def evidence_from_results(data, label_prefix: str, base_dir: str = "") -> list:
     """Turn parsed results into evidence dicts of kind devices (+ text, + links when they were requested)."""
     r = parse_device_results(data)
     out = []
     devs = r["devices"]
-    bad = [d for d in devs if [p for p in d.get("problems", []) if not _is_text_problem(p)]]
+    bad = [d for d in devs if _device_is_bad(d)]
     warned = [d for d in devs if d["verdict"] != "fail" and d.get("warnings")] + [d for d in devs if d["verdict"] == "warn"]
     if not devs:
         status, reason = "empty", "no devices in results"
@@ -134,7 +168,8 @@ def evidence_from_results(data, label_prefix: str, base_dir: str = "") -> list:
         status, reason = "passed", f"{len(devs)} devices loaded the page with no blocking problems"
     out.append({"kind": "devices", "url": r["url"], "status": status, "reason": reason, "devices": devs,
                 "warn_count": len({d["id"] for d in warned}), "sheet": r["sheet"], "base_dir": base_dir,
-                "generatedAt": r["generatedAt"]})
+                "generatedAt": r["generatedAt"],
+                "failed_device_ids": [d["id"] for d in devs if d["verdict"] == "fail"]})
     texts = {}
     for d in devs:
         for e in d.get("expectText", []) or []:
@@ -240,6 +275,40 @@ def required_kinds(tags, text, present_kinds):
     return need, "implied by the wording"
 
 
+_URL_RE = re.compile(r"https?://[^\s)\]>\"'`,]+", re.I)
+_QUOTED_RE = re.compile(r"\"([^\"]+)\"|\u201c([^\u201d]+)\u201d|'([^']{3,})'")
+
+
+def _norm(t: str) -> str:
+    return re.sub(r"\s+", " ", (t or "").strip().lower())
+
+
+def _norm_url(u: str) -> str:
+    return u.strip().rstrip("/.").lower()
+
+
+def evidence_matches_claim(kind: str, e: dict, claim_text: str):
+    """Does this evidence actually speak about this claim? Returns (matches, why_not).
+
+    text: the claim must contain one of the --expect-text strings (or quote it), so a banner that was checked cannot
+          vouch for an unrelated sentence. devices/links: a URL named in the claim must be one that was checked.
+    """
+    claim_n = _norm(claim_text)
+    if kind == "text":
+        texts = [_norm(t) for t in e.get("texts", [])]
+        quoted = [_norm(next(g for g in m.groups() if g)) for m in _QUOTED_RE.finditer(claim_text)]
+        if any(t and (t in claim_n) for t in texts) or any(q in texts for q in quoted):
+            return True, ""
+        return False, f"{e['id']} text: the claim does not contain any checked text ({', '.join(repr(t) for t in e.get('texts', []))})"
+    if kind in ("devices", "links"):
+        named = [_norm_url(u) for u in _URL_RE.findall(claim_text)]
+        if named:
+            have = _norm_url(e.get("url", ""))
+            if not any(have == n or have.startswith(n + "/") or n.startswith(have + "/") for n in named):
+                return False, f"{e['id']} {kind}: the claim names a different page than the one checked ({e.get('url', '?')})"
+    return True, ""
+
+
 def judge_claim(raw: str, evidence: list) -> dict:
     tags, text = parse_claim(raw)
     present = [k for k in KINDS if any(e["kind"] == k for e in evidence)]
@@ -255,7 +324,13 @@ def judge_claim(raw: str, evidence: list) -> dict:
         if not items:
             unproven.append(f"no {k} evidence")
             continue
+        matched, mismatched = [], []
         for e in items:
+            ok, why_not = evidence_matches_claim(k, e, text)
+            (matched.append(e) if ok else mismatched.append(why_not))
+        if not matched:  # evidence about something else cannot vouch for this claim
+            unproven.extend(mismatched)
+        for e in matched:
             res["evidence"].append(e["id"])
             if e["status"] in ("failed", "timeout"):
                 failed.append(f"{e['id']} {k}: {e['reason']}")
@@ -276,6 +351,9 @@ def judge_claim(raw: str, evidence: list) -> dict:
 
 def overall_verdict(claims: list, evidence: list) -> str:
     if any(e["status"] in ("failed", "timeout") for e in evidence) or any(c["verdict"] == FAILED for c in claims):
+        return FAILED
+    # Any single device that failed fails the whole report, whatever the evidence summary says.
+    if any(d.get("verdict") == "fail" for e in evidence if e["kind"] == "devices" for d in e.get("devices", [])):
         return FAILED
     if not evidence or any(c["verdict"] == NOT_VERIFIED for c in claims) or any(e["status"] == "empty" for e in evidence):
         return NOT_VERIFIED

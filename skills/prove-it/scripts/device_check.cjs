@@ -8,10 +8,11 @@
 const fs = require('fs');
 const path = require('path');
 
-const VERSION = '0.1.0';
+const VERSION = '0.1.1';
+const PLAYWRIGHT_VERSION = '1.62.1';
 const INSTALL_HELP =
   'Playwright is not installed.\n' +
-  '  Install it:   npm i -D playwright && npx playwright install chromium\n' +
+  `  Install it:   npm i -D playwright@${PLAYWRIGHT_VERSION} && npx playwright@${PLAYWRIGHT_VERSION} install chromium\n` +
   '  Or point at an existing copy: PLAYWRIGHT_PATH=/path/to/node_modules/playwright node device_check.cjs <url>';
 
 const HELP = `device_check.cjs ${VERSION}: check a live page on phone, tablet and desktop.
@@ -94,12 +95,49 @@ function headersFor(requestUrl, targetOrigin, headers) {
   return origin === targetOrigin ? headers : null;
 }
 
+// Remove the configured header names from a header map (case-insensitive). Used on every request that is NOT to the
+// target origin: after a redirect, the browser can carry the custom header over to the new origin, so we strip it.
+function withoutHeaders(reqHeaders, headers) {
+  const drop = new Set(Object.keys(headers || {}).map((k) => k.toLowerCase()));
+  const out = {};
+  for (const [k, v] of Object.entries(reqHeaders || {})) if (!drop.has(k.toLowerCase())) out[k] = v;
+  return out;
+}
+
+// Local and private-network hosts. A page fulfilled by us loses its "local" address space, and Chromium then blocks
+// it from calling other localhost services, so for these hosts we only probe for redirects and let the browser load.
+function isLocalHost(hostname) {
+  const h = String(hostname).toLowerCase().replace(/^\[|\]$/g, '');
+  return h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h === '::1' ||
+    /^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) || /^172\.(1[6-9]|2\d|3[01])\./.test(h) || /^169\.254\./.test(h);
+}
+
+// Playwright does not call the route handler again for a redirect hop, and Chromium keeps a header that was added with
+// route.continue({headers}) on the redirected request, even when it goes to another origin. So for requests to the
+// target origin we look at the response first: a 3xx is handed back to the browser as it is (never followed by us), and
+// the browser then requests the new location as a fresh request that is judged by its own origin.
 async function attachHeaders(ctx, targetOrigin, headers) {
   if (!headers || !Object.keys(headers).length) return;
-  await ctx.route('**/*', (route) => {
+  const targetLocal = isLocalHost(new URL(targetOrigin).hostname);
+  await ctx.route('**/*', async (route) => {
     const req = route.request();
     const extra = headersFor(req.url(), targetOrigin, headers);
-    return extra ? route.continue({ headers: { ...req.headers(), ...extra } }) : route.continue();
+    if (!extra) {
+      // Other origin: make sure the custom headers do not ride along.
+      const clean = withoutHeaders(req.headers(), headers);
+      const carried = Object.keys(clean).length !== Object.keys(req.headers()).length;
+      return carried ? route.continue({ headers: clean }) : route.continue();
+    }
+    const merged = { ...withoutHeaders(req.headers(), headers), ...extra };
+    if (req.method() !== 'GET' && req.method() !== 'HEAD') return route.continue({ headers: merged });
+    try {
+      const resp = await route.fetch({ headers: merged, maxRedirects: 0 });
+      const isRedirect = resp.status() >= 300 && resp.status() < 400 && resp.headers()['location'];
+      if (isRedirect || !targetLocal) return route.fulfill({ response: resp });
+      return route.continue({ headers: merged });
+    } catch (e) {
+      return route.abort();
+    }
   });
 }
 
@@ -422,7 +460,7 @@ async function main() {
 
   let browser;
   try { browser = await pw.chromium.launch(); } catch (e) {
-    console.error('Could not start Chromium: ' + String(e.message).split('\n')[0] + '\n  Run: npx playwright install chromium');
+    console.error('Could not start Chromium: ' + String(e.message).split('\n')[0] + `\n  Run: npx playwright@${PLAYWRIGHT_VERSION} install chromium`);
     return 2;
   }
   const results = { tool: 'prove-it/device_check', version: VERSION, url: opts.url, generatedAt: new Date().toISOString(), devices: [], links: null, summary: null, contactSheet: null };
@@ -465,4 +503,4 @@ if (require.main === module) {
   main().then((c) => process.exit(c), (e) => { console.error('device_check crashed: ' + (e && e.stack ? e.stack : e)); process.exit(2); });
 }
 
-module.exports = { parseArgs, judge, DEVICE_DEFS, headersFor, envHeaders };
+module.exports = { parseArgs, judge, DEVICE_DEFS, headersFor, envHeaders, withoutHeaders, isLocalHost };

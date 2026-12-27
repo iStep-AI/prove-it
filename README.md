@@ -61,7 +61,7 @@ Or copy `skills/prove-it/` into your skills folder by hand.
 **Needs:** `python3` (3.9+) and `node` (18+). Device checks also need Playwright:
 
 ```
-npm i -D playwright && npx playwright install chromium
+npm i -D playwright@1.62.1 && npx playwright@1.62.1 install chromium
 ```
 
 (about 150 MB, once). Already have Playwright somewhere else? Set `PLAYWRIGHT_PATH=/path/to/node_modules/playwright`. Without it, the skill still runs tests and writes PROOF.md, and says plainly that device claims are NOT VERIFIED.
@@ -119,4 +119,4 @@ python3 -m unittest discover tests
 
 Offline unit tests for the evidence and claim logic. The browser integration tests run only when Playwright is available and skip cleanly otherwise (`PLAYWRIGHT_PATH=... python3 -m unittest discover tests` to include them).
 
-MIT licensed. Built by [iStep](https://istep.dev), a Charleston, SC team that builds AI agents that do real work. Want iStep to set this up for your team? https://istep.dev/book?ref=istep-prove-it
+Made by iStep (https://istep.dev). Free, MIT.

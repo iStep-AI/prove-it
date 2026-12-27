@@ -47,7 +47,7 @@ class CliWithoutBrowser(unittest.TestCase):
         r = self.run_cli("--help")
         self.assertEqual(r.returncode, 0)
         self.assertIn("--expect-text", r.stdout)
-        self.assertEqual(self.run_cli("--version").stdout.strip(), "0.1.0")
+        self.assertEqual(self.run_cli("--version").stdout.strip(), "0.1.1")
 
     def test_usage_errors_exit_2(self):
         self.assertEqual(self.run_cli().returncode, 2)
@@ -105,7 +105,7 @@ class _Recorder(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-@unittest.skipUnless(playwright_ready(), "Playwright + Chromium not available (npm i -D playwright && npx playwright install chromium)")
+@unittest.skipUnless(playwright_ready(), "Playwright + Chromium not available (npm i -D playwright@1.62.1 && npx playwright@1.62.1 install chromium)")
 class HeaderOriginIntegration(unittest.TestCase):
     def test_header_reaches_target_origin_only(self):
         servers = []
@@ -138,7 +138,7 @@ class HeaderOriginIntegration(unittest.TestCase):
             shutil.rmtree(out, ignore_errors=True)
 
 
-@unittest.skipUnless(playwright_ready(), "Playwright + Chromium not available (npm i -D playwright && npx playwright install chromium)")
+@unittest.skipUnless(playwright_ready(), "Playwright + Chromium not available (npm i -D playwright@1.62.1 && npx playwright@1.62.1 install chromium)")
 class DeviceCheckIntegration(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -203,6 +203,67 @@ class DeviceCheckIntegration(unittest.TestCase):
             md = f.read()
         self.assertIn("### FAILED: the page fits on a phone", md)
         self.assertIn("wider than", md)
+
+
+
+@unittest.skipUnless(playwright_ready(), "Playwright + Chromium not available (npm i -D playwright@1.62.1 && npx playwright@1.62.1 install chromium)")
+class RedirectHeaderIntegration(unittest.TestCase):
+    """The custom header must not follow a redirect from the target origin to another origin."""
+
+    def test_header_not_forwarded_on_cross_origin_redirect(self):
+        seen_other = []
+
+        class Other(_Recorder):
+            seen = seen_other
+
+        other = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Other)
+        other.other_port = 0
+        threading.Thread(target=other.serve_forever, daemon=True).start()
+        other_port = other.server_address[1]
+        seen_main = []
+
+        class Main(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                seen_main.append((self.path, {k.lower(): v for k, v in self.headers.items()}))
+                if self.path == "/start":
+                    self.send_response(302)
+                    self.send_header("Location", "http://localhost:%d/landing" % other_port)  # other origin (host differs)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                body = b"ok"
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(body)
+
+        main = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Main)
+        threading.Thread(target=main.serve_forever, daemon=True).start()
+        out = tempfile.mkdtemp(prefix="prove-it-redir-")
+        try:
+            subprocess.run([NODE, DEVICE_CHECK, "http://127.0.0.1:%d/start" % main.server_address[1], "--out", out,
+                            "--devices", "desktop", "--no-sheet", "--wait", "200"],
+                           capture_output=True, text=True, timeout=120,
+                           env={**os.environ, "PROVEIT_HEADERS": json.dumps({"X-Bypass": "tok123"})})
+            self.assertTrue(any(p == "/start" and h.get("x-bypass") == "tok123" for p, h in seen_main), seen_main)
+            self.assertTrue(any(p == "/landing" for p, _ in seen_other), seen_other)
+            self.assertFalse([1 for _, h in seen_other if "x-bypass" in h], seen_other)
+        finally:
+            main.shutdown()
+            other.shutdown()
+            shutil.rmtree(out, ignore_errors=True)
+
+
+class HeaderHelperTests(unittest.TestCase):
+    @unittest.skipUnless(NODE, "node not available")
+    def test_without_headers_strips_case_insensitively(self):
+        code = ("const d=require(process.argv[1]);"
+                "console.log(JSON.stringify(d.withoutHeaders({'x-bypass':'a','Accept':'b'},{'X-Bypass':'a'})))")
+        r = subprocess.run([NODE, "-e", code, DEVICE_CHECK], capture_output=True, text=True, timeout=30)
+        self.assertEqual(json.loads(r.stdout), {"Accept": "b"}, r.stdout + r.stderr)
 
 
 if __name__ == "__main__":

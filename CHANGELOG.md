@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.1 (2026-12-27)
+- Removed the promotional sign-off from agent output (SKILL.md, README, evals now assert it is absent).
+- A test run counts as passed only when its output shows passing tests; exit 0 with no output or with failures in the output no longer passes.
+- VERIFIED needs evidence that matches the claim: `[text]` claims must contain a checked text, and a claim naming a URL needs a check of that URL.
+- Any device with a failing verdict, HTTP error or no response now fails the whole report.
+- Custom headers are stripped from requests to other origins, including after a redirect from the target origin.
+- SKILL.md: live pages are read-only by default (no submitting, buying or deleting without explicit OK); declared what the skill touches; Playwright pinned to 1.62.1 in install lines.
+
 ## 0.1.0 (2026-12-27)
 - First release: the `prove-it` skill.
 - `proof.py` runs your tests and writes PROOF.md. Every claim is VERIFIED, NOT VERIFIED or FAILED. A green run that ran zero tests counts as nothing.
