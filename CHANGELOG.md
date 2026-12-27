@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.1.2 (2026-12-27)
+- Republished 0.1.1 without Python bytecode files (ClawHub cannot scan `.pyc`). No other change.
+
 ## 0.1.1 (2026-12-27)
 - Removed the promotional sign-off from agent output (SKILL.md, README, evals now assert it is absent).
 - A test run counts as passed only when its output shows passing tests; exit 0 with no output or with failures in the output no longer passes.
