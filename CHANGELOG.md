@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.8 (2026-12-28)
+- Security: fixes from the skills.sh Snyk audit and the ClawHub scan (a claim that names a device is now backed only by that device).
+- Fixed: device evidence was matched to a claim by kind and URL only, so a passing desktop-only check could mark an iPhone claim VERIFIED. A claim naming a device or class (iPhone, iPad, Android, phone, tablet, mobile, desktop, or a profile like iPhone 15 Pro Max or Pixel 7) is now VERIFIED only by a passing check on that device. A claim naming several devices needs each. A fail on a named device makes the claim FAILED; a named device that was never checked leaves it NOT VERIFIED.
+- SKILL.md "What this skill touches" now spells out file writes (PROOF.md, proof/ screenshots, --json), network (only the URLs you pass), and environment (the one --header-env variable). `allowed-tools` is unchanged.
+- Tests added for desktop-only vs iPhone, iPhone pass, iPhone fail with desktop pass, "phone and tablet" with only a phone, specific profiles, and a check that the profile table matches device_check.cjs. The shared test fixture for hand-built device evidence now carries its device list (the shape real evidence has).
+
 ## 0.1.7 (2026-12-28)
 - Security: fixes from the skills.sh Snyk audit (round 2).
 - `--header` and the `PROVEIT_HEADERS` variable now refuse credential-like header names (authorization, proxy-authorization, cookie, x-api-key, and any name containing token, secret, key or auth, case-insensitive). The message points to `--header-env`, and never shows the value.

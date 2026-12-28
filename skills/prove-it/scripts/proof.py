@@ -22,7 +22,7 @@ import sys
 import time
 import uuid
 
-VERSION = "0.1.7"
+VERSION = "0.1.8"
 DEFAULT_MAX_AGE_MIN = 60
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_DEVICE_SCRIPT = os.path.join(HERE, "device_check.cjs")
@@ -475,6 +475,79 @@ def evidence_matches_claim(kind: str, e: dict, claim_text: str):
     return True, ""
 
 
+# ---------------------------------------------------------------- named devices
+# Keep in step with DEVICE_DEFS in device_check.cjs (a test compares the two).
+KNOWN_PROFILES = (
+    ("iphone-15-pro-max", "iPhone 15 Pro Max", "phone"),
+    ("iphone-15", "iPhone 15", "phone"),
+    ("ipad-portrait", "iPad portrait", "tablet"),
+    ("ipad-landscape", "iPad landscape", "tablet"),
+    ("pixel-7", "Pixel 7", "phone"),
+    ("desktop", "Desktop 1440", "desktop"),
+)
+# Generic device words -> (name shown in reports, test on a device record).
+_GENERIC_DEVICE_WORDS = (
+    (re.compile(r"\biphones?\b"), "iPhone", lambda d: "iphone" in _dev_text(d)),
+    (re.compile(r"\bipads?\b"), "iPad", lambda d: "ipad" in _dev_text(d)),
+    (re.compile(r"\bios\b"), "iOS", lambda d: "iphone" in _dev_text(d) or "ipad" in _dev_text(d)),
+    (re.compile(r"\b(?:android|pixels?)\b"), "Android", lambda d: "pixel" in _dev_text(d) or "android" in _dev_text(d)),
+    (re.compile(r"\b(?:smart)?phones?\b"), "phone", lambda d: d.get("kind") == "phone"),
+    (re.compile(r"\btablets?\b"), "tablet", lambda d: d.get("kind") == "tablet"),
+    (re.compile(r"\bmobile\b"), "mobile", lambda d: d.get("kind") in ("phone", "tablet")),
+    (re.compile(r"\bdesktops?\b"), "desktop", lambda d: d.get("kind") == "desktop"),
+)
+
+
+def _dev_text(d: dict) -> str:
+    return f"{d.get('id', '')} {d.get('label', '')}".lower()
+
+
+def device_mentions(claim_text: str) -> list:
+    """Devices or device classes a claim names: [(name, test(device_record) -> bool), ...]. A named profile (an iPhone 15
+    Pro Max, a Pixel 7, an iPad landscape) matches only that profile; a class word (iPhone, phone, tablet, Android,
+    mobile, desktop) matches any profile of that class. URLs are ignored."""
+    text = " " + _URL_RE.sub(" ", claim_text or "").lower() + " "
+    found = []
+    for pid, label, _kind in KNOWN_PROFILES:  # longest names first, and each is removed so "iPhone 15" does not eat "iPhone 15 Pro Max"
+        words = [re.escape(w) for w in re.split(r"[\s-]+", label.lower())]
+        rx = re.compile(r"(?<![a-z0-9])" + r"[\s-]+".join(words) + r"(?![a-z0-9])")
+        if rx.search(text) or re.search(r"(?<![a-z0-9])" + re.escape(pid) + r"(?![a-z0-9])", text):
+            found.append((label, (lambda d, pid=pid: d.get("id") == pid)))
+            text = rx.sub(" ", text).replace(pid, " ")
+    for rx, name, test in _GENERIC_DEVICE_WORDS:
+        if rx.search(text):
+            found.append((name, test))
+    return found
+
+
+def judge_named_devices(e: dict, mentions: list):
+    """Judge a claim that names devices against one devices evidence entry. Returns (state, detail, warn_count) with
+    state failed | missing | passed. Only devices the claim names count: a pass on another device proves nothing,
+    a failure on a named device fails the claim, and a named device that was never checked leaves it unproven."""
+    devs = e.get("devices")
+    if not isinstance(devs, list) or not devs:
+        if e.get("status") in ("failed", "timeout"):
+            return "failed", e.get("reason", "device check failed"), 0
+        return "missing", "the evidence does not say which devices were checked", 0
+    failed, missing, warned = [], [], set()
+    for name, test in mentions:
+        hits = [d for d in devs if isinstance(d, dict) and test(d)]
+        if not hits:
+            missing.append(name)
+            continue
+        for d in hits:
+            if _device_is_bad(d):
+                failed.append(f"{d.get('label', d.get('id'))} failed")
+            elif d.get("verdict") == "warn" or d.get("warnings"):
+                warned.add(d.get("id"))
+    if failed:
+        return "failed", "; ".join(dict.fromkeys(failed)), 0
+    if missing:
+        checked = ", ".join(str(d.get("label", d.get("id"))) for d in devs if isinstance(d, dict)) or "none"
+        return "missing", f"the claim names {', '.join(missing)} but that device was not checked (checked: {checked})", 0
+    return "passed", "", len(warned)
+
+
 def judge_claim(raw: str, evidence: list) -> dict:
     tags, text = parse_claim(raw)
     present = [k for k in KINDS if any(e["kind"] == k for e in evidence)]
@@ -485,6 +558,7 @@ def judge_claim(raw: str, evidence: list) -> dict:
         return res
     notes = []
     failed, unproven = [], []
+    mentions = device_mentions(text)
     for k in need:
         items = [e for e in evidence if e["kind"] == k]
         if not items:
@@ -497,6 +571,17 @@ def judge_claim(raw: str, evidence: list) -> dict:
         if not matched:  # evidence about something else cannot vouch for this claim
             unproven.extend(mismatched)
         for e in matched:
+            if k == "devices" and mentions:  # a claim that names a device is judged on that device only
+                state, why_dev, n_warn = judge_named_devices(e, mentions)
+                if state == "missing":
+                    unproven.append(f"{e['id']} devices: {why_dev}")
+                    continue
+                res["evidence"].append(e["id"])
+                if state == "failed":
+                    failed.append(f"{e['id']} devices: {why_dev}")
+                elif n_warn:
+                    notes.append(f"{e['id']} has {n_warn} device warning(s)")
+                continue
             res["evidence"].append(e["id"])
             if e["status"] in ("failed", "timeout"):
                 failed.append(f"{e['id']} {k}: {e['reason']}")

@@ -82,6 +82,7 @@ Evidence has to match the claim, not just exist:
 - `--results FILE` (an earlier page check) is refused unless it is less than `--max-age` minutes old (default 60), is for the page named with `--target-url`, and was taken at the code's current git commit. Prefer `--url`, which always runs a fresh check.
 - A `[text]` claim must contain the exact words you passed to `--expect-text` (or quote them). Text checked for one sentence cannot vouch for another.
 - A claim that names a URL is only backed by a check of that URL.
+- A claim that names a device (iPhone, iPad, Android, phone, tablet, mobile, desktop, or a profile such as iPhone 15 Pro Max or Pixel 7) is backed only by a passing check on that device. A pass on another device does not count. A claim naming several devices needs each one. A fail on a named device makes the claim FAILED. A named device that was never checked leaves the claim NOT VERIFIED.
 - If any single device fails, the overall result is FAILED, whatever else passed.
 
 Exit codes: 0 all verified, 1 something FAILED, 3 something is still NOT VERIFIED (including no claims), 2 you used it wrong.
@@ -98,10 +99,13 @@ Read the whole PROOF.md. Warnings (small tap targets, third-party failures) are 
 
 ## What this skill touches
 
+Declared scope, in full. `allowed-tools` pre-approves only the two scripts (`python3 scripts/proof.py`, `node scripts/device_check.cjs`); everything below happens inside them.
+
 - Runs: the test command you pass with `--test` (one command you chose, run without a shell unless you add `--shell`; it runs with your normal environment) (in `--cwd` or the current folder), `git rev-parse` and `git status` to record which commit was checked, `python3` for `scripts/proof.py`, and `node` for `scripts/device_check.cjs` (Playwright, headless Chromium).
-- Reads: your project files only through the `--test` command you chose; the one environment variable NAME you pass to `--header-env` (value is used for the request header and never written to the report, results or logs).
-- Network: only the URLs you pass with `--url`, plus what those pages load and, with `--links`, GET requests to links found on them (same site unless you add `--external-links`). No data is sent to iStep or anyone else.
-- Files written: `PROOF.md`, `proof/` (screenshots, `results.json`, `contact-sheet.png`) next to it, and optionally the `--json` file. Nothing else is read or changed. The page checker (node) receives only a short allow-list of environment variables (PATH, HOME, proxy and Playwright settings), not your other secrets. Header values come from `--header-env` (an environment variable the user set), or `--header` / `PROVEIT_HEADERS` for harmless values, and are never written to the report.
+- File writes: `PROOF.md` (the `--out` path), the screenshots folder `proof/` next to it (screenshots, `results.json`, `contact-sheet.png`; or the `--dir` / `--out` folder you pass to the page checker), and optionally the `--json` file. Nothing else is written, moved or deleted.
+- File reads: your project files only through the `--test` command you chose, plus a `--results` file you name.
+- Network: only the URLs you pass with `--url` (or a local, preview or staging URL of the work being checked), plus what those pages load and, with `--links`, GET requests to links found on them (same site unless you add `--external-links`). No data is sent to iStep or anyone else.
+- Environment: the page checker (node) receives only a short allow-list of variables (PATH, HOME, proxy, Playwright settings), not your other secrets. The one extra variable is the one whose NAME you pass to `--header-env`: its value is used for the request header, sent only to that URL's origin, and never written to the report, results or logs. `--header` / `PROVEIT_HEADERS` are for harmless values only and refuse credential-like names.
 - Needs `python3` and `node`; Playwright 1.62.1 only for page checks.
 
 ## Quick reference

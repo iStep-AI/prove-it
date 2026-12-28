@@ -8,7 +8,7 @@
 const fs = require('fs');
 const path = require('path');
 
-const VERSION = '0.1.7';
+const VERSION = '0.1.8';
 const PLAYWRIGHT_VERSION = '1.62.1';
 const INSTALL_HELP =
   'Playwright is not installed.\n' +

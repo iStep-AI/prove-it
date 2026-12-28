@@ -14,9 +14,13 @@ sys.path.insert(0, os.path.join(HERE, "..", "skills", "prove-it", "scripts"))
 import proof  # noqa: E402
 
 
+def _kind_of(id_):
+    return "desktop" if id_ == "desktop" else "tablet" if "ipad" in id_ else "phone"
+
+
 def device(id_, verdict="pass", problems=None, warnings=None, expect=None, overflow=0, taps=0):
     return {
-        "id": id_, "label": id_.title(), "kind": "desktop" if id_ == "desktop" else "phone",
+        "id": id_, "label": id_.title(), "kind": _kind_of(id_),
         "viewport": {"width": 393, "height": 852}, "status": 200, "loadMs": 120, "consoleErrors": [], "pageErrors": [],
         "failedRequests": [], "overflow": {"viewportW": 393, "docW": 393 + overflow, "px": overflow},
         "tapTargets": None if id_ == "desktop" else {"count": taps, "examples": []},
@@ -171,7 +175,11 @@ class ClaimTests(unittest.TestCase):
         return {"kind": "tests", "status": status, "reason": status}
 
     def _dev_ev(self, status="passed"):
-        return {"kind": "devices", "status": status, "reason": status}
+        # Same shape evidence_from_results builds: which devices were checked travels with the evidence.
+        return {"kind": "devices", "status": status, "reason": status,
+                "devices": [device("iphone-15", verdict="fail" if status == "failed" else "pass",
+                                   problems=["horizontal overflow"] if status == "failed" else None),
+                            device("ipad-portrait"), device("desktop")]}
 
     def test_verified_needs_evidence(self):
         c = proof.judge_claim("it works", [])
@@ -285,6 +293,80 @@ class EvidenceStrictnessTests(unittest.TestCase):
         ev2 = with_ids(proof.evidence_from_results(results(url="https://example.test/checkout"), "D"))
         self.assertEqual(proof.judge_claim("[devices] https://example.test/ fits on a phone", ev2)["verdict"], proof.NOT_VERIFIED)
         self.assertEqual(proof.judge_claim("[devices] https://example.test/checkout/ fits on a phone", ev2)["verdict"], proof.VERIFIED)
+
+    def _named(self, devs, url="https://example.test/"):
+        return with_ids(proof.evidence_from_results(results(devs, url=url), "D"))
+
+    def test_desktop_only_evidence_cannot_verify_an_iphone_claim(self):
+        ev = self._named([device("desktop")])
+        for text in ["[devices] the checkout fits on an iPhone", "the iPhone layout works", "[devices] it looks right on mobile",
+                     "[devices] the page fits on a phone", "[devices] it works on Android", "[devices] fine on the iPad"]:
+            c = proof.judge_claim(text, ev)
+            self.assertEqual(c["verdict"], proof.NOT_VERIFIED, text)
+            self.assertEqual(c["evidence"], [], text)
+            self.assertIn("not checked", c["reason"], text)
+
+    def test_matching_device_evidence_verifies_the_claim(self):
+        ev = self._named([device("iphone-15"), device("desktop")])
+        c = proof.judge_claim("[devices] the checkout fits on an iPhone", ev)
+        self.assertEqual(c["verdict"], proof.VERIFIED)
+        self.assertEqual(c["evidence"], ["D1"])
+        self.assertEqual(proof.judge_claim("[devices] the page fits on desktop", ev)["verdict"], proof.VERIFIED)
+        self.assertEqual(proof.judge_claim("[devices] iPhone 15 looks right", ev)["verdict"], proof.VERIFIED)
+
+    def test_failing_named_device_fails_the_claim_and_the_report(self):
+        devs = [device("iphone-15", verdict="fail", problems=["horizontal overflow 40px"], overflow=40), device("desktop")]
+        ev = self._named(devs)
+        c = proof.judge_claim("[devices] the checkout fits on an iPhone", ev)
+        self.assertEqual(c["verdict"], proof.FAILED)
+        self.assertIn("failed", c["reason"])
+        self.assertEqual(proof.overall_verdict([c], ev), proof.FAILED)
+        # the desktop claim is not rescued or sunk by the iPhone, but the report as a whole is still FAILED
+        d = proof.judge_claim("[devices] the page fits on desktop", ev)
+        self.assertEqual(proof.overall_verdict([d], ev), proof.FAILED)
+
+    def test_phone_and_tablet_claim_needs_both(self):
+        phone_only = self._named([device("iphone-15"), device("desktop")])
+        c = proof.judge_claim("[devices] the page works on phone and tablet", phone_only)
+        self.assertEqual(c["verdict"], proof.NOT_VERIFIED)
+        self.assertIn("tablet", c["reason"])
+        both = self._named([device("iphone-15"), device("ipad-portrait")])
+        self.assertEqual(proof.judge_claim("[devices] the page works on phone and tablet", both)["verdict"], proof.VERIFIED)
+        tablet_fails = self._named([device("iphone-15"), device("ipad-portrait", verdict="fail", problems=["horizontal overflow"], overflow=9)])
+        self.assertEqual(proof.judge_claim("[devices] the page works on phone and tablet", tablet_fails)["verdict"], proof.FAILED)
+
+    def test_specific_profile_name_needs_that_profile(self):
+        ev = self._named([device("iphone-15"), device("desktop")])
+        self.assertEqual(proof.judge_claim("[devices] fits on iPhone 15 Pro Max", ev)["verdict"], proof.NOT_VERIFIED)
+        self.assertEqual(proof.judge_claim("[devices] fits on the Pixel 7", ev)["verdict"], proof.NOT_VERIFIED)
+        self.assertEqual(proof.judge_claim("[devices] fits on iPad landscape", self._named([device("ipad-portrait")]))["verdict"], proof.NOT_VERIFIED)
+        pro = self._named([device("iphone-15-pro-max")])
+        self.assertEqual(proof.judge_claim("[devices] fits on iPhone 15 Pro Max", pro)["verdict"], proof.VERIFIED)
+        self.assertEqual(proof.judge_claim("[devices] fits on iPhone 15", pro)["verdict"], proof.NOT_VERIFIED)
+
+    def test_device_words_in_a_url_do_not_count_as_devices(self):
+        ev = self._named([device("desktop")], url="https://example.test/mobile-menu")
+        c = proof.judge_claim("[devices] https://example.test/mobile-menu renders", ev)
+        self.assertEqual(c["verdict"], proof.VERIFIED)
+
+    def test_evidence_without_a_device_list_cannot_back_a_named_device(self):
+        ev = with_ids([{"kind": "devices", "status": "passed", "reason": "ok"}])
+        self.assertEqual(proof.judge_claim("[devices] fits on an iPhone", ev)["verdict"], proof.NOT_VERIFIED)
+        bad = with_ids([{"kind": "devices", "status": "failed", "reason": "x"}])
+        self.assertEqual(proof.judge_claim("[devices] fits on an iPhone", bad)["verdict"], proof.FAILED)
+
+    def test_device_mentions(self):
+        names = lambda t: [n for n, _ in proof.device_mentions(t)]
+        self.assertEqual(names("works on iPhone 15 Pro Max and iPad"), ["iPhone 15 Pro Max", "iPad"])
+        self.assertEqual(names("phone and tablet"), ["phone", "tablet"])
+        self.assertEqual(names("the button changes colour"), [])
+        self.assertEqual(names("https://x.test/iphone-page loads"), [])
+
+    def test_known_profiles_match_device_check(self):
+        import re
+        src = read(os.path.join(HERE, "..", "skills", "prove-it", "scripts", "device_check.cjs"))
+        defs = re.findall(r"^\s*'?([a-z0-9-]+)'?: \{ label: '([^']+)', kind: '([a-z]+)'", src, re.M)
+        self.assertEqual(sorted(defs), sorted(proof.KNOWN_PROFILES))
 
     def test_child_env_drops_secrets(self):
         env = proof.child_env({"PATH": "/bin", "HOME": "/h", "PLAYWRIGHT_PATH": "/p", "OPENAI_API_KEY": "x", "GITHUB_TOKEN": "y", "AWS_SECRET_ACCESS_KEY": "z"})
