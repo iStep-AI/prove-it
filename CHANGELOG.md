@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.10 (2026-12-28)
+- Security: fixes from the ClawHub scan of 0.1.9. Text evidence is now matched to the page a claim names (text found on one page can no longer verify a claim about another). A claim about how the page looks (looks, visible, design, aligned, readable, overlap, cut off) is NOT VERIFIED until someone records what they saw in the screenshots with `--saw`; measured numbers alone cannot prove it.
+- Tests added for both. One existing test claim changed from "looks right" to a measured claim ("fits without sideways scrolling"), because a looks-right claim now needs `--saw`.
+
 ## 0.1.9 (2026-12-28)
 - Security: same fix as 0.1.8 (device claims are backed only by the named device), republished without the Python bytecode file that ClawHub refuses to scan (0.1.8 never became public).
 

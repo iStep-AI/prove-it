@@ -312,7 +312,7 @@ class EvidenceStrictnessTests(unittest.TestCase):
         self.assertEqual(c["verdict"], proof.VERIFIED)
         self.assertEqual(c["evidence"], ["D1"])
         self.assertEqual(proof.judge_claim("[devices] the page fits on desktop", ev)["verdict"], proof.VERIFIED)
-        self.assertEqual(proof.judge_claim("[devices] iPhone 15 looks right", ev)["verdict"], proof.VERIFIED)
+        self.assertEqual(proof.judge_claim("[devices] iPhone 15 fits without sideways scrolling", ev)["verdict"], proof.VERIFIED)
 
     def test_failing_named_device_fails_the_claim_and_the_report(self):
         devs = [device("iphone-15", verdict="fail", problems=["horizontal overflow 40px"], overflow=40), device("desktop")]
@@ -367,6 +367,36 @@ class EvidenceStrictnessTests(unittest.TestCase):
         src = read(os.path.join(HERE, "..", "skills", "prove-it", "scripts", "device_check.cjs"))
         defs = re.findall(r"^\s*'?([a-z0-9-]+)'?: \{ label: '([^']+)', kind: '([a-z]+)'", src, re.M)
         self.assertEqual(sorted(defs), sorted(proof.KNOWN_PROFILES))
+
+    def test_visual_claim_needs_a_recorded_look(self):
+        ev = self._named([device("iphone-15"), device("desktop")])
+        for text in ["[devices] the iPhone page looks right", "[devices] the hero is visible on the phone",
+                     "[devices] the design matches on desktop"]:
+            c = proof.judge_claim(text, ev)
+            self.assertEqual(c["verdict"], proof.NOT_VERIFIED, text)
+            self.assertIn("--saw", c["reason"], text)
+            self.assertEqual(proof.judge_claim(text, ev, saw=["hero fully visible, nothing overlaps"])["verdict"], proof.VERIFIED, text)
+        # measured claims need no look
+        self.assertEqual(proof.judge_claim("[devices] the page fits on an iPhone", ev)["verdict"], proof.VERIFIED)
+
+    def test_visual_claim_that_failed_stays_failed_with_or_without_a_look(self):
+        ev = self._named([device("iphone-15", verdict="fail", problems=["horizontal overflow"], overflow=30)])
+        self.assertEqual(proof.judge_claim("[devices] the iPhone page looks right", ev, saw=["fine"])["verdict"], proof.FAILED)
+
+    def test_text_found_on_one_page_cannot_verify_a_claim_about_another(self):
+        d = device("iphone-15", expect=[{"text": "Free delivery", "found": True}])
+        ev = with_ids(proof.evidence_from_results(results([d], url="https://example.test/"), "D"))
+        ok = proof.judge_claim("[text] https://example.test/ says Free delivery", ev)
+        self.assertEqual(ok["verdict"], proof.VERIFIED)
+        other = proof.judge_claim("[text] https://example.test/checkout says Free delivery", ev)
+        self.assertEqual(other["verdict"], proof.NOT_VERIFIED)
+        self.assertEqual(other["evidence"], [])
+        self.assertIn("different page", other["reason"])
+        two = with_ids(proof.evidence_from_results(results([d], url="https://example.test/"), "D")
+                       + proof.evidence_from_results(results([device("iphone-15", expect=[{"text": "Free delivery", "found": False}])],
+                                                             url="https://example.test/checkout"), "D"))
+        self.assertEqual(proof.judge_claim("[text] https://example.test/ says Free delivery", two)["verdict"], proof.VERIFIED)
+        self.assertEqual(proof.judge_claim("[text] https://example.test/checkout says Free delivery", two)["verdict"], proof.FAILED)
 
     def test_child_env_drops_secrets(self):
         env = proof.child_env({"PATH": "/bin", "HOME": "/h", "PLAYWRIGHT_PATH": "/p", "OPENAI_API_KEY": "x", "GITHUB_TOKEN": "y", "AWS_SECRET_ACCESS_KEY": "z"})

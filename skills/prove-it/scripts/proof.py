@@ -22,7 +22,7 @@ import sys
 import time
 import uuid
 
-VERSION = "0.1.9"
+VERSION = "0.1.10"
 DEFAULT_MAX_AGE_MIN = 60
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_DEVICE_SCRIPT = os.path.join(HERE, "device_check.cjs")
@@ -441,6 +441,10 @@ def required_kinds(tags, text, present_kinds):
     return need, "implied by the wording"
 
 
+# Words that make a claim a judgment about how the page looks. Measured numbers (overflow, status, console errors) cannot
+# prove these: someone has to look at the screenshots and say what they saw (--saw).
+VISUAL_WORDS = re.compile(r"\b(looks?|looking|appearance|appears?|visual(?:ly)?|visible|design|aligned|alignment|colou?rs?|styled?|"
+                          r"styling|readable|legible|overlap\w*|cut off|clipped|hidden|covered|pretty|beautiful)\b", re.I)
 _URL_RE = re.compile(r"https?://[^\s)\]>\"'`,]+", re.I)
 _QUOTED_RE = re.compile(r"\"([^\"]+)\"|\u201c([^\u201d]+)\u201d|'([^']{3,})'")
 
@@ -460,18 +464,17 @@ def evidence_matches_claim(kind: str, e: dict, claim_text: str):
           vouch for an unrelated sentence. devices/links: a URL named in the claim must be one that was checked.
     """
     claim_n = _norm(claim_text)
+    if kind in ("text", "devices", "links"):
+        named = [_norm_url(u) for u in _URL_RE.findall(claim_text)]
+        if named and e.get("url") and _norm_url(e["url"]) not in named:
+            # the exact page that was checked, not a parent or a child of it: text found on one page says nothing about another
+            return False, f"{e['id']} {kind}: the claim names a different page than the one checked ({e.get('url', '?')})"
     if kind == "text":
         texts = [_norm(t) for t in e.get("texts", [])]
         quoted = [_norm(next(g for g in m.groups() if g)) for m in _QUOTED_RE.finditer(claim_text)]
         if any(t and (t in claim_n) for t in texts) or any(q in texts for q in quoted):
             return True, ""
         return False, f"{e['id']} text: the claim does not contain any checked text ({', '.join(repr(t) for t in e.get('texts', []))})"
-    if kind in ("devices", "links"):
-        named = [_norm_url(u) for u in _URL_RE.findall(claim_text)]
-        if named:
-            have = _norm_url(e.get("url", ""))
-            if have not in named:  # the exact page that was checked, not a parent or a child of it
-                return False, f"{e['id']} {kind}: the claim names a different page than the one checked ({e.get('url', '?')})"
     return True, ""
 
 
@@ -548,7 +551,7 @@ def judge_named_devices(e: dict, mentions: list):
     return "passed", "", len(warned)
 
 
-def judge_claim(raw: str, evidence: list) -> dict:
+def judge_claim(raw: str, evidence: list, saw=None) -> dict:
     tags, text = parse_claim(raw)
     present = [k for k in KINDS if any(e["kind"] == k for e in evidence)]
     need, why = required_kinds(tags, text, present)
@@ -559,6 +562,9 @@ def judge_claim(raw: str, evidence: list) -> dict:
     notes = []
     failed, unproven = [], []
     mentions = device_mentions(text)
+    if "devices" in need and VISUAL_WORDS.search(_URL_RE.sub(" ", text)) and not saw:
+        unproven.append("a claim about how the page looks needs someone to look at the screenshots and record what they saw "
+                        "(--saw); measured layout numbers alone cannot prove it")
     for k in need:
         items = [e for e in evidence if e["kind"] == k]
         if not items:
@@ -860,7 +866,7 @@ def main(argv=None) -> int:
     claims = []
     try:
         for raw in args.claim:
-            claims.append(judge_claim(raw, evidence))
+            claims.append(judge_claim(raw, evidence, saw=args.saw))
     except ProofError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2

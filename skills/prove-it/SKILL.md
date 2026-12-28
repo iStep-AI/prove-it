@@ -81,7 +81,8 @@ Evidence has to match the claim, not just exist:
 - A report with no `--claim` is NOT VERIFIED: pass at least one claim.
 - `--results FILE` (an earlier page check) is refused unless it is less than `--max-age` minutes old (default 60), is for the page named with `--target-url`, and was taken at the code's current git commit. Prefer `--url`, which always runs a fresh check.
 - A `[text]` claim must contain the exact words you passed to `--expect-text` (or quote them). Text checked for one sentence cannot vouch for another.
-- A claim that names a URL is only backed by a check of that URL.
+- A claim that names a URL is only backed by a check of that exact URL, for page, text and link evidence alike. Text found on one page never vouches for another.
+- A claim about how the page looks (looks right, visible, design, aligned, colours, readable, overlap, cut off) cannot be proven by measured numbers. It stays NOT VERIFIED until you have opened the screenshots and recorded what you saw with `--saw`.
 - A claim that names a device (iPhone, iPad, Android, phone, tablet, mobile, desktop, or a profile such as iPhone 15 Pro Max or Pixel 7) is backed only by a passing check on that device. A pass on another device does not count. A claim naming several devices needs each one. A fail on a named device makes the claim FAILED. A named device that was never checked leaves the claim NOT VERIFIED.
 - If any single device fails, the overall result is FAILED, whatever else passed.
 
