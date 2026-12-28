@@ -24,6 +24,8 @@ function headerFromEnv(spec, env) {
   const header = eq >= 0 ? spec.slice(0, eq).trim() : null;
   const name = (eq >= 0 ? spec.slice(eq + 1) : spec).trim();
   if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) throw new Error('--header-env needs an environment variable NAME (letters, digits, underscore)');
+  // The value is sent to the URL being checked, so only a variable made for this may be named (see proof.py header_env_name_ok).
+  if (!/^PROVEIT_|PREVIEW|BYPASS|STAGING/i.test(name)) throw new Error(`--header-env ${name}: only a variable made for this may be sent to a page (its name starts with PROVEIT_ or contains PREVIEW, BYPASS or STAGING), so no other secret can be sent by mistake. Ask the user to set one, e.g. export PROVEIT_AUTH='x-bypass: <value>' in their own shell, then use --header-env PROVEIT_AUTH`);
   const raw = env[name];
   if (!raw || !raw.trim()) throw new Error(`--header-env ${name}: the environment variable ${name} is not set (or is empty). Ask the user to set it in their own shell.`);
   if (header === null) {

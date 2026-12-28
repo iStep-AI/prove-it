@@ -34,6 +34,17 @@ def playwright_ready():
         return False
 
 
+GIT_ENV = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+
+
+def git_repo(path):
+    """A scratch git repository with one commit. Since 0.1.13 a run in a folder with an unknown git state cannot be VERIFIED."""
+    os.makedirs(path, exist_ok=True)
+    for args in (["init", "-q"], ["commit", "-q", "--allow-empty", "-m", "x"]):
+        subprocess.run(["git", *args], cwd=path, check=True, env=GIT_ENV, capture_output=True)
+    return path
+
+
 class QuietHandler(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -48,7 +59,7 @@ class CliWithoutBrowser(unittest.TestCase):
         r = self.run_cli("--help")
         self.assertEqual(r.returncode, 0)
         self.assertIn("--expect-text", r.stdout)
-        self.assertEqual(self.run_cli("--version").stdout.strip(), "0.1.12")
+        self.assertEqual(self.run_cli("--version").stdout.strip(), "0.1.13")
 
     def js(self, body, env=None):
         code = "const d=require(%s);%s" % (json.dumps(DEVICE_CHECK), body)
@@ -83,8 +94,8 @@ class CliWithoutBrowser(unittest.TestCase):
         self.assertEqual(json.loads(r.stdout), {"x-bypass": "1"})
 
     def test_header_env_accepts_credential_names(self):
-        r = self.js("console.log(JSON.stringify(d.parseArgs(['http://a.test','--header-env','Authorization=PT_TOK']).headers))",
-                    {"PT_TOK": "Bearer s3cret-value"})
+        r = self.js("console.log(JSON.stringify(d.parseArgs(['http://a.test','--header-env','Authorization=PROVEIT_PT_TOK']).headers))",
+                    {"PROVEIT_PT_TOK": "Bearer s3cret-value"})
         self.assertEqual(json.loads(r.stdout), {"Authorization": "Bearer s3cret-value"})
 
     def test_usage_errors_exit_2(self):
@@ -353,8 +364,7 @@ class CrawlCompletenessIntegration(unittest.TestCase):
 
     def run_proof(self, name, *extra):
         url = f"http://127.0.0.1:{self.port}/many.html"
-        out = os.path.join(self.tmp, name)
-        os.makedirs(out)
+        out = git_repo(os.path.join(self.tmp, name))
         r = subprocess.run([sys.executable, "-B", PROOF, "--url", url, "--devices", "desktop", "--links",
                             "--claim", f"[links] no broken links on {url}", "--out", os.path.join(out, "PROOF.md"), "--json", os.path.join(out, "r.json"), *extra],
                            capture_output=True, text=True, timeout=240, cwd=out)

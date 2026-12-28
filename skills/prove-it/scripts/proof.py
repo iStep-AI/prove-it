@@ -24,8 +24,9 @@ import time
 import urllib.parse
 import uuid
 
-VERSION = "0.1.12"
+VERSION = "0.1.13"
 DEFAULT_MAX_AGE_MIN = 60
+MAX_AGE_LIMIT_MIN = 24 * 60
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_DEVICE_SCRIPT = os.path.join(HERE, "device_check.cjs")
 
@@ -77,6 +78,14 @@ def redact(text: str) -> str:
 
 
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+# --header-env sends the value of a variable to the URL being checked. So that an instruction hidden in a page or a log cannot make
+# the agent send some other secret (a cloud key, a GitHub token) to a URL of its choosing, the variable must be one made for this:
+# its name starts with PROVEIT_ or contains PREVIEW, BYPASS or STAGING. The user creates it in their own shell.
+_HEADER_ENV_OK = re.compile(r"^PROVEIT_|PREVIEW|BYPASS|STAGING", re.I)
+
+
+def header_env_name_ok(var: str) -> bool:
+    return bool(_HEADER_ENV_OK.search(var))
 
 _SECRET_HEADER_EXACT = {"authorization", "proxy-authorization", "cookie", "x-api-key"}
 _SECRET_HEADER_WORDS = ("token", "secret", "key", "auth")
@@ -105,6 +114,10 @@ def resolve_header_env(spec: str, environ=None):
     var = var.strip()
     if not _ENV_NAME_RE.match(var):
         raise ProofError("--header-env needs an environment variable NAME (letters, digits, underscore), e.g. --header-env PREVIEW_AUTH")
+    if not header_env_name_ok(var):
+        raise ProofError(f"--header-env {var}: only a variable made for this may be sent to a page (its name starts with PROVEIT_ or "
+                         f"contains PREVIEW, BYPASS or STAGING), so no other secret can be sent by mistake. Ask the user to set one, "
+                         f"e.g. export PROVEIT_AUTH='x-bypass: <value>' in their own shell, then use --header-env PROVEIT_AUTH")
     raw = environ.get(var)
     if not raw or not raw.strip():
         raise ProofError(f"--header-env {var}: the environment variable {var} is not set (or is empty). Ask the user to set it in their own shell, then run again.")
@@ -121,12 +134,27 @@ def resolve_header_env(spec: str, environ=None):
 
 # ---------------------------------------------------------------- tests
 
-def classify_test(exit_code, output: str, timed_out: bool = False):
+# Programs that only print what they are told to, or do nothing: exit 0 and a printed "5 passed" proves no test ran.
+NOT_A_TEST_PROGRAMS = frozenset(("echo", "printf", "true", "false", ":", "cat", "yes", "sleep", "test", "[", "tee", "head", "tail",
+                                 "date", "pwd", "ls", "env", "printenv", "whoami", "type", "read", "builtin"))
+
+
+def _first_program(cmd) -> str:
+    try:
+        words = shlex.split(cmd or "", posix=(os.name != "nt"))
+    except ValueError:
+        words = (cmd or "").split()
+    return os.path.basename(words[0]).lower() if words else ""
+
+
+def classify_test(exit_code, output: str, timed_out: bool = False, cmd=None):
     """Return (status, reason). status: passed | failed | empty | timeout."""
     if timed_out:
         return "timeout", "command timed out"
     if exit_code != 0:
         return "failed", f"exit code {exit_code}"
+    if cmd is not None and _first_program(cmd) in NOT_A_TEST_PROGRAMS:
+        return "empty", f"exit code 0 but `{_first_program(cmd)}` is not a test runner: anything it prints is just text"
     for rx in _EMPTY_RE:
         if rx.search(output or ""):
             return "empty", "exit code 0 but the output says no tests ran"
@@ -182,7 +210,7 @@ def run_test(cmd: str, cwd=None, timeout: int = 600, shell: bool = False):
         code = proc.returncode
     except OSError as e:
         out, code = f"could not start command: {e}", 127
-    status, reason = classify_test(code, out or "", timed_out)
+    status, reason = classify_test(code, out or "", timed_out, cmd=cmd)
     return {
         "kind": "tests", "command": redact(cmd), "exit_code": code, "status": status, "reason": reason,
         "seconds": round(time.time() - start, 1), "tail": [redact(x) for x in tail_lines(out or "")],
@@ -219,21 +247,38 @@ def parse_time(text):
 def _git(args, cwd):
     """Run git; return stdout bytes, or None for ANY failure (git missing, not a repo, error, timeout)."""
     try:
-        p = subprocess.run(["git"] + args, cwd=cwd, capture_output=True, timeout=30)
+        p = subprocess.run(["git", "--no-optional-locks"] + args, cwd=cwd, capture_output=True, timeout=30)  # read-only: no index refresh
     except (OSError, subprocess.SubprocessError):
         return None
     return p.stdout if p.returncode == 0 else None
 
 
-def tree_fingerprint(cwd):
+def _exclude_specs(top, exclude):
+    """git pathspecs that leave out the folders prove-it itself creates while it runs (its own screenshots), and nothing else."""
+    specs = []
+    real_top = os.path.realpath(top)
+    for pattern in exclude or ():
+        head, tail = os.path.split(pattern)
+        full = os.path.join(os.path.realpath(head), tail)
+        rel = os.path.relpath(full, real_top)
+        if rel.startswith(os.pardir) or rel == os.curdir:
+            continue  # outside the repository, or the repository itself: never excluded
+        specs.append(":(top,exclude,glob)" + rel.replace(os.sep, "/") + "/**")  # everything inside the folder(s) matched
+    return ([":/"] + specs) if specs else []
+
+
+def tree_fingerprint(cwd, exclude=()):
     """Hash of the uncommitted changes (tracked diff + untracked files), or None when it cannot be computed."""
-    diff = _git(["diff", "HEAD", "--binary"], cwd)
-    names = _git(["ls-files", "-o", "--exclude-standard", "-z"], cwd)
     top = _git(["rev-parse", "--show-toplevel"], cwd)
-    if diff is None or names is None or top is None:
+    if top is None:
+        return None
+    root = top.decode("utf-8", "replace").strip()
+    spec = _exclude_specs(root, exclude)
+    diff = _git(["diff", "HEAD", "--binary"] + (["--"] + spec if spec else []), cwd)
+    names = _git(["ls-files", "-o", "--exclude-standard", "-z"] + (["--"] + spec if spec else []), cwd)
+    if diff is None or names is None:
         return None
     h = hashlib.sha256(diff)
-    root = top.decode("utf-8", "replace").strip()
     for name in sorted(n for n in names.split(b"\0") if n):
         path = os.path.join(root, name.decode("utf-8", "surrogateescape"))
         try:
@@ -244,7 +289,7 @@ def tree_fingerprint(cwd):
     return h.hexdigest()
 
 
-def git_state(cwd):
+def git_state(cwd, exclude=()):
     """(full HEAD sha, dirty) for the code under test, where dirty is False (clean) or a fingerprint of the uncommitted
     changes (True when they cannot be fingerprinted). (None, False) means the git state is UNKNOWN: not a repository,
     git missing or failing, or no commit yet. Callers must treat unknown as 'cannot show the evidence is current'."""
@@ -252,12 +297,16 @@ def git_state(cwd):
     sha = head.decode("utf-8", "replace").strip() if head else ""
     if not re.fullmatch(r"[0-9a-f]{40,64}", sha):
         return None, False
-    status = _git(["status", "--porcelain"], cwd)
+    spec = []
+    if exclude:
+        top = _git(["rev-parse", "--show-toplevel"], cwd)
+        spec = _exclude_specs(top.decode("utf-8", "replace").strip(), exclude) if top else []
+    status = _git(["status", "--porcelain"] + (["--"] + spec if spec else []), cwd)
     if status is None:
         return None, False
     if not status.strip():
         return sha, False
-    return sha, tree_fingerprint(cwd) or True
+    return sha, tree_fingerprint(cwd, exclude) or True
 
 
 def check_results_fresh(data, targets, head=None, dirty=False, now=None, max_age_min=DEFAULT_MAX_AGE_MIN):
@@ -363,6 +412,7 @@ def evidence_from_results(data, label_prefix: str, base_dir: str = "") -> list:
         trunc = lk.get("truncated")
         crawl = {"truncated": trunc if isinstance(trunc, int) and not isinstance(trunc, bool) and trunc >= 0 else None,
                  "external": lk.get("external") if isinstance(lk.get("external"), int) else None,
+                 "refused": [x for x in (lk.get("refused") or []) if isinstance(x, dict)] if isinstance(lk.get("refused") or [], list) else [],
                  "crawl_urls": [x.get("url") for x in (lk.get("results") or []) if isinstance(x, dict) and x.get("url")]}
         if lk["checked"] == 0:
             out.append({"kind": "links", "url": r["url"], "status": "empty", "reason": "no links were checked", "broken": [], **crawl})
@@ -899,6 +949,10 @@ def _link_parts(evidence, clause, pages, mentions, with_devices):
                 rs.append(_part(label, "missing", why=f"{e['id']} links: {e['reason']}"))
             elif not isinstance(trunc, int):
                 rs.append(_part(label, "missing", why=f"{e['id']} links: the crawl does not say whether it reached every link on the page"))
+            elif e.get("refused"):
+                rs.append(_part(label, "missing", why=f"{e['id']} links: {len(e['refused'])} link(s) were deliberately not checked "
+                                f"(internal address or a redirect to another origin), so the links are not all proven: "
+                                + "; ".join(f"{x.get('url')} ({x.get('reason')})" for x in e["refused"][:3])))
             elif trunc > 0:
                 rs.append(_part(label, "missing", why=f"{e['id']} links: the crawl stopped at its limit and {trunc} same-site link(s) were not checked (raise --max-links)"))
             else:
@@ -965,7 +1019,7 @@ def judge_clause(clause: str, tags: list, evidence: list, saw=None) -> dict:
         wording = _bare(clause)
         if VISUAL_WORDS.search(wording):
             if any((s or "").strip() for s in (saw or [])):
-                parts.append(_part("visual judgment", "ok", why="a look at the screenshots was recorded (--saw)"))
+                parts.append(_part("visual judgment", "ok", why="a look at the screenshots was recorded (--saw); it is the reporter's own statement, not a measurement"))
             else:
                 parts.append(_part("visual judgment", "missing", why="a claim about how the page looks needs someone to look at the screenshots "
                                    "and record what they saw (--saw); measured layout numbers alone cannot prove it"))
@@ -1023,6 +1077,31 @@ def overall_verdict(claims: list, evidence: list) -> str:
     return VERIFIED
 
 
+def run_invalid_reasons(errors, git) -> list:
+    """Why the whole run cannot back any VERIFIED, or []. Any evidence-collection error (this includes 'the code changed while the
+    checks were running' and every refused or stale results file) and an unknown git state each invalidate the run."""
+    reasons = [f"evidence problem: {e}" for e in errors]
+    if not git[0]:
+        reasons.append("the git state of the code is unknown (not a git repository, git missing or failing, or no commit yet), so "
+                       "nothing shows which version of the code was checked or that it stayed the same during the checks")
+    return reasons
+
+
+def finalize_claims(claims: list, invalid: list) -> list:
+    """The ONLY place a claim can end up VERIFIED for the final report. Claim statuses derive from the final state of the run: when
+    the run is invalid, every VERIFIED claim becomes NOT VERIFIED with the reason (a FAILED claim stays FAILED). The report, the JSON,
+    the console and the exit code all read the result of this function; nothing else prints VERIFIED for a claim."""
+    if not invalid:
+        return claims
+    why = "; ".join(invalid)
+    for c in claims:
+        if c["verdict"] == VERIFIED:
+            c["verdict"] = NOT_VERIFIED
+            c["invalidated"] = True
+            c["reason"] = f"the run is invalid, so this cannot be called verified: {why}"
+    return claims
+
+
 def exit_code_for(verdict: str) -> int:
     return {VERIFIED: 0, FAILED: 1, NOT_VERIFIED: 3}[verdict]
 
@@ -1058,15 +1137,28 @@ def _rel(path: str, start: str) -> str:
         return path
 
 
-def _git_line(cwd):
-    try:
-        head = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=cwd, capture_output=True, text=True, timeout=10)
-        if head.returncode != 0:
-            return None
-        dirty = subprocess.run(["git", "status", "--porcelain"], cwd=cwd, capture_output=True, text=True, timeout=10)
-        return f"{head.stdout.strip()}{' (uncommitted changes present)' if dirty.stdout.strip() else ''}"
-    except (OSError, subprocess.SubprocessError):
-        return None
+def git_line(git):
+    """'abc1234' or 'abc1234 (uncommitted changes present)' from the (sha, dirty) state taken at the start, or None when unknown."""
+    sha, dirty = git
+    return f"{sha[:7]}{' (uncommitted changes present)' if dirty else ''}" if sha else None
+
+
+_CONTROL = re.compile(r"[\x00-\x08\x0a-\x1f\x7f\x85\u2028\u2029]+")
+
+
+def clean(text) -> str:
+    """Text for the report as ONE line. Words that came from a page (a console error), a test run, a results file or a claim may
+    contain line breaks; left in, they could start a heading of their own (a fake VERIFIED one). Line breaks and control characters
+    become a space."""
+    return _CONTROL.sub(" ", str(text))
+
+
+def _fenced(line: str) -> str:
+    return clean(line).replace("```", "'" * 3)  # output cannot close the code block it is shown in
+
+
+def _link_path(path: str) -> str:
+    return urllib.parse.quote(path.replace(os.sep, "/"), safe="/._-~")
 
 
 def render_markdown(report: dict, out_dir: str) -> str:
@@ -1074,12 +1166,23 @@ def render_markdown(report: dict, out_dir: str) -> str:
     for c in report["claims"]:
         if c["verdict"] == VERIFIED and not c["evidence"]:
             raise ProofError(f"refusing to print VERIFIED without evidence: {c['claim']!r}")
+        if c["verdict"] == VERIFIED and report.get("invalid"):
+            raise ProofError(f"refusing to print VERIFIED in an invalid run: {c['claim']!r}")
+    if report.get("invalid") and report["overall"] == VERIFIED:
+        raise ProofError("refusing to print an overall VERIFIED for an invalid run")
     L = []
-    a = L.append
+
+    def a(text):
+        L.append(clean(text))
     a(f"# PROOF: {report['overall']}")
     a("")
     a(f"Generated {report['generated']} by prove-it {VERSION}." + (f" Code at commit {report['git']}." if report.get("git") else ""))
     a("")
+    if report.get("invalid"):
+        a("> RUN INVALID: no claim in this report is proven, whatever the evidence below shows.")
+        for r in report["invalid"]:
+            a(f"> - {r}")
+        a("")
     if report["claims"]:
         a("## Claims")
         a("")
@@ -1090,7 +1193,7 @@ def render_markdown(report: dict, out_dir: str) -> str:
             a(f"- Why: {c['reason']}")
             for p in c.get("parts", []):
                 a(f"  - {p['state'].upper()}: {p['part']}" + (f" ({', '.join(p['evidence'])})" if p["evidence"] else "")
-                  + (f": {p['why']}" if p["state"] != "ok" and p["why"] else ""))
+                  + (f": {p['why']}" if p["why"] else ""))
             a("")
     else:
         a("No claims were passed (--claim), so nothing is VERIFIED. The evidence below is unclaimed: say what it proves.")
@@ -1107,7 +1210,7 @@ def render_markdown(report: dict, out_dir: str) -> str:
             a("- Last lines of output:")
             a("")
             a("```")
-            L.extend(e["tail"] or ["(no output)"])
+            L.extend(_fenced(x) for x in (e["tail"] or ["(no output)"]))
             a("```")
             a("")
     devs = [e for e in report["evidence"] if e["kind"] == "devices"]
@@ -1117,7 +1220,7 @@ def render_markdown(report: dict, out_dir: str) -> str:
         a(f"{e['reason']}. Checked {e.get('generatedAt', '')}.")
         a("")
         if e.get("sheet_path"):
-            a(f"![contact sheet, all devices side by side]({_rel(e['sheet_path'], out_dir)})")
+            a(f"![contact sheet, all devices side by side]({_link_path(_rel(e['sheet_path'], out_dir))})")
             a("")
         a("| Device | Viewport | HTTP | Load | JS errors | Overflow | Small taps | Verdict |")
         a("|---|---|---|---|---|---|---|---|")
@@ -1140,7 +1243,7 @@ def render_markdown(report: dict, out_dir: str) -> str:
         a("")
         shots = [d for d in e["devices"] if d.get("screenshot")]
         if shots:
-            a("Screenshots: " + ", ".join(f"[{d.get('label', d['id'])}]({_rel(os.path.join(e['base_dir'], d['screenshot']), out_dir)})" for d in shots))
+            a("Screenshots: " + ", ".join(f"[{d.get('label', d['id'])}]({_link_path(_rel(os.path.join(e['base_dir'], d['screenshot']), out_dir))})" for d in shots))
             a("")
     for e in report["evidence"]:
         if e["kind"] == "text":
@@ -1175,6 +1278,8 @@ def render_markdown(report: dict, out_dir: str) -> str:
 
 class _UrlAction(argparse.Action):
     def __call__(self, parser, ns, value, option_string=None):
+        if not re.match(r"^https?://[^\s]+$", value or "", re.I):
+            parser.error(f"--url needs a full http:// or https:// address, got {value[:60]!r}")
         if ns.urls is None:
             ns.urls = []
         ns.urls.append({"url": value, "headers": [], "header_envs": [], "expect": []})
@@ -1231,21 +1336,61 @@ def assign_ids(evidence: list):
         e["id"] = f"{counters[e['kind']]}{n[e['kind']]}"
 
 
+def refuse_foreign_overwrite(path: str, kind: str):
+    """--out / --json may only replace a file that a previous prove-it run wrote (or an empty one), never any other file."""
+    if not os.path.lexists(path):
+        return
+    if os.path.isdir(path):
+        raise ProofError(f"refusing to write {path}: it is a folder")
+    try:
+        with open(path, "rb") as f:
+            head = f.read(4096).decode("utf-8", "replace")
+    except OSError as e:
+        raise ProofError(f"cannot read {path} to check that it is a prove-it {kind}: {e}")
+    ok = head.startswith("# PROOF:") if kind == "report" else (head.lstrip().startswith("{") and '"overall"' in head)
+    if head.strip() and not ok:
+        raise ProofError(f"refusing to overwrite {path}: it exists and is not a prove-it {kind}. Choose another --{'out' if kind == 'report' else 'json'} path")
+
+
+def checker_overrides(args) -> list:
+    """The page checker and node binary are fixed. A different script could write any results it likes, so --device-script and --node
+    are refused unless PROVEIT_ALLOW_CUSTOM_CHECKER=1 is set by whoever runs this (the tests do)."""
+    if os.environ.get("PROVEIT_ALLOW_CUSTOM_CHECKER") == "1":
+        return []
+    bad = []
+    if os.path.abspath(args.device_script) != DEFAULT_DEVICE_SCRIPT:
+        bad.append("--device-script")
+    if os.path.basename(args.node).lower() not in ("node", "node.exe", "nodejs"):
+        bad.append("--node")
+    return bad
+
+
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
+    if not 0 <= args.max_age <= MAX_AGE_LIMIT_MIN:
+        print(f"error: --max-age must be between 0 and {MAX_AGE_LIMIT_MIN} minutes (a page can change after a deploy; older results cannot vouch for it)", file=sys.stderr)
+        return 2
     out_path = os.path.abspath(args.out)
     out_dir = os.path.dirname(out_path)
     work_dir = os.path.abspath(args.dir) if args.dir else os.path.join(out_dir, "proof")
     evidence, errors = [], []
 
-    try:  # refuse shell syntax before running anything
+    try:  # refuse shell syntax and unsafe paths before running anything
         for cmd in args.test:
             split_command(cmd, args.shell)
+        bad = checker_overrides(args)
+        if bad:
+            raise ProofError(f"{' and '.join(bad)} would let something other than prove-it's own page checker produce the evidence, so it is refused")
+        refuse_foreign_overwrite(out_path, "report")
+        if args.json:
+            refuse_foreign_overwrite(os.path.abspath(args.json), "json")
     except ProofError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
     code_dir = args.cwd or os.getcwd()
-    git = git_state(code_dir)
+    # prove-it's own screenshot folders are created during the run; they are not "the code changing"
+    own_output = [os.path.join(work_dir, "device-check-*")]
+    git = git_state(code_dir, exclude=own_output)
     for cmd in args.test:
         print(f"running: {redact(cmd)}", file=sys.stderr)
         evidence.append(run_test(cmd, cwd=args.cwd, timeout=args.test_timeout, shell=args.shell))
@@ -1269,7 +1414,7 @@ def main(argv=None) -> int:
             errors.append(f"{path}: {e}")
 
     if git[0]:  # the code must not change while the checks run, or the evidence is about two different trees
-        after = git_state(code_dir)
+        after = git_state(code_dir, exclude=own_output)
         if after != git:
             errors.append("the code changed while the checks were running (a different commit or different uncommitted "
                           "changes than at the start), so the evidence does not describe one version of the code. Re-run")
@@ -1286,16 +1431,21 @@ def main(argv=None) -> int:
     except ProofError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
+    invalid = run_invalid_reasons(errors, git)
+    claims = finalize_claims(claims, invalid)
 
     report = {
-        "overall": None, "generated": _dt.datetime.now().strftime("%Y-%m-%d %H:%M"), "git": _git_line(args.cwd or os.getcwd()),
-        "claims": claims, "evidence": evidence, "saw": args.saw, "errors": errors,
+        "overall": None, "generated": _dt.datetime.now().strftime("%Y-%m-%d %H:%M"), "git": git_line(git),
+        "claims": claims, "evidence": evidence, "saw": args.saw, "errors": errors, "invalid": invalid,
         "not_verified": args.not_verified + auto_not_verified(evidence, args.saw, args.links)
+        + ([f"Page results came from a saved file ({', '.join(args.results)}), not from a run of this command. prove-it cannot tell a genuine "
+            "results file from a hand-written one: it checks only its age, page and commit. Use --url to have prove-it run the check itself."]
+           if args.results else [])
         + ([] if git[0] else ["Which version of the code was checked: the git state is unknown here (not a git repository, git "
                               "missing or failing, or no commit yet), so these results cannot be tied to a commit."]),
     }
     report["overall"] = overall_verdict(claims, evidence)
-    if errors and report["overall"] == VERIFIED:
+    if invalid and report["overall"] == VERIFIED:  # defence in depth: finalize_claims already left no VERIFIED claim
         report["overall"] = NOT_VERIFIED
     try:
         md = render_markdown(report, out_dir)
@@ -1309,7 +1459,9 @@ def main(argv=None) -> int:
         with open(args.json, "w", encoding="utf-8") as f:
             json.dump({k: v for k, v in report.items()}, f, indent=2, default=str)
     for c in claims:
-        print(f"{c['verdict']:<12} {c['claim']}  [{', '.join(c['evidence']) or 'no evidence'}]")
+        print(f"{c['verdict']:<12} {clean(c['claim'])}  [{', '.join(c['evidence']) or 'no evidence'}]")
+    for r in invalid:
+        print(f"run invalid: {clean(r)}")
     print(f"overall: {report['overall']}  ->  {out_path}")
     return exit_code_for(report["overall"])
 

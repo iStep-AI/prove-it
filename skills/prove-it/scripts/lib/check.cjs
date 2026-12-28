@@ -6,15 +6,25 @@ const path = require('path');
 const { DEVICE_DEFS, contextOptions } = require('./devices.cjs');
 const { attachHeaders, headersFor } = require('./headers.cjs');
 const { pageProbe, judge, autoScroll } = require('./probe.cjs');
+const { checkLink, blockedHostName } = require('./netguard.cjs');
 
 async function checkDevice(pw, browser, id, url, opts) {
   const def = DEVICE_DEFS[id];
   const ctxOpts = contextOptions(pw, def);
   const ctx = await browser.newContext({ ...ctxOpts, ignoreHTTPSErrors: false });
   await attachHeaders(ctx, new URL(url).origin, opts.headers);
+  // A page on a public host has no business calling loopback, private or metadata addresses on THIS machine's network: block those
+  // (by address or by local-looking name) so a hostile page cannot use the browser as a probe. A page the user named on localhost or a
+  // private network is exempt (they asked to test it, and it calls its own API there).
+  if (!blockedHostName(new URL(url).hostname)) {
+    await ctx.route('**/*', (route) => {
+      let u; try { u = new URL(route.request().url()); } catch (e) { return route.fallback(); }
+      return blockedHostName(u.hostname) ? route.abort('blockedbyclient') : route.fallback();
+    });
+  }
   const page = await ctx.newPage();
   const rec = {
-    id, label: def.label, kind: def.kind,
+    id, label: def.label, kind: def.kind, requestedUrl: url,
     viewport: ctxOpts.viewport, status: null, finalUrl: null, title: '', loadMs: null, navError: null,
     consoleErrors: [], pageErrors: [], failedRequests: [], overflow: null, offscreen: [], tapTargets: null,
     viewportMeta: null, expectText: [], screenshot: null, fold: null,
@@ -81,33 +91,23 @@ async function checkDevice(pw, browser, id, url, opts) {
   return judge(rec, opts);
 }
 
-async function checkLinks(pw, browser, url, linkList, opts) {
+async function checkLinks(pw, browser, url, linkList, opts, probe) {
   const origin = new URL(url).origin;
   const eligible = linkList.filter((l) => opts.externalLinks || new URL(l).origin === origin);
   const todo = eligible.slice(0, opts.maxLinks);
-  const ctx = await browser.newContext();
   // truncated: links that were eligible but not checked because of the cap (--max-links). A claim about "all links" is only
   // provable when this is 0. external: other-site links that were not checked because --external-links was not given.
+  // refused: links that were NOT fully checked on purpose (internal address, redirect to another origin): unverified, not broken.
   const out = { checked: todo.length, skipped: Math.max(0, linkList.length - todo.length), truncated: eligible.length - todo.length,
-    external: linkList.length - eligible.length, broken: [], results: [] };
+    external: linkList.length - eligible.length, broken: [], refused: [], results: [] };
   for (const l of todo) {
-    let status = null; let error = null;
-    try {
-      // Follow redirects by hand so the headers are re-decided for every hop (never sent to another origin).
-      let target = l;
-      for (let hop = 0; ; hop++) {
-        const extra = headersFor(target, origin, opts.headers);
-        const r = await ctx.request.get(target, { timeout: 15000, maxRedirects: 0, ...(extra ? { headers: extra } : {}) });
-        status = r.status();
-        const loc = r.headers()['location'];
-        if (status >= 300 && status < 400 && loc && hop < 5) { target = new URL(loc, target).href; continue; }
-        break;
-      }
-    } catch (e) { error = String(e.message).split('\n')[0]; }
-    out.results.push({ url: l, status, error });
-    if (error || status >= 400) out.broken.push({ url: l, status, error });
+    // Redirects are followed by hand (max 5) so every hop is judged: headers only to the named origin, and any other host
+    // must not be an internal address (see netguard.cjs). The response body is never read.
+    const r = await checkLink(l, origin, opts, (t) => headersFor(t, origin, opts.headers), probe);
+    out.results.push({ url: l, status: r.status, error: r.error, ...(r.refused ? { refused: r.refused } : {}) });
+    if (r.refused) out.refused.push({ url: l, reason: r.refused });
+    else if (r.error || r.status >= 400) out.broken.push({ url: l, status: r.status, error: r.error });
   }
-  await ctx.close();
   return out;
 }
 

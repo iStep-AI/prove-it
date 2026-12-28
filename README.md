@@ -108,6 +108,8 @@ Exit codes (`proof.py`): `0` all verified, `1` something failed, `3` something s
 ## Privacy
 
 Everything runs on your machine. Tests run as you typed them (one command, no shell unless you pass `--shell`). `device_check` opens only the URLs you give it (plus, with `--links`, the same-origin links it finds there; add `--external-links` and it also sends a plain GET to links on other sites), in a local headless Chromium. Nothing is sent to iStep or any third party. A header for a protected preview (`--header-env NAME`, read from an environment variable you set) is sent only to the origin of the URL you gave, never to other sites the page loads from or links to, including after redirects. `proof.py` hands header values to `device_check` through the `PROVEIT_HEADERS` environment variable, not the command line, so they do not show up in the process list. Test output in PROOF.md has obvious tokens and secrets redacted, but read it before pasting it publicly.
+- **An invalid run proves nothing.** If the code changed while the checks ran, the git state is unknown (not a git repository, git missing, no commit yet), or any evidence could not be collected or was refused, every claim that would have been VERIFIED prints NOT VERIFIED with the reason (report, JSON, console and exit code 3). A FAILED claim stays FAILED.
+- A URL that redirects to another site fails the device (the numbers would be about the other page). A `--test` command that only prints (`echo`, `printf`, `cat`, `true`) is not a test run.
 
 ## Honest limits
 
@@ -115,6 +117,8 @@ Everything runs on your machine. Tests run as you typed them (one command, no sh
 - Loads pages; it does not log in or click through flows. The skill tells the agent to click the thing it changed with a browser tool. Use `--header-env NAME` for token-protected previews (you set the variable; the secret never goes through the agent). `--header` and `PROVEIT_HEADERS` refuse credential-like header names (authorization, cookie, x-api-key, anything with token, secret, key or auth) and point to `--header-env`.
 - It measures layout and errors. It cannot judge whether a design looks good: the agent has to look at the screenshots, and `--saw` records what it saw.
 - Windows is best effort (untested).
+- A test command can print anything: prove-it records the exact command and the last lines of output so you can read them, but it cannot tell a real test runner from a script that imitates one. `--saw` and saved `--results` files are as trustworthy as whoever wrote them; `--url` runs the checker itself.
+- The line-by-line security review (every way to a false VERIFIED, every outbound request, file write and subprocess, fixed or why it is safe) is [docs/threat-review.md](docs/threat-review.md).
 - Tap target and cut-off detection are heuristics; `--strict` makes small taps fail.
 
 ## Tests

@@ -77,6 +77,18 @@ then several of them in one claim). The rule below covers all of them at once, a
 | 30 | `/a says "iPhone 15 deals"` [desktop only] | VERIFIED | a device word inside quotes is text, not a device |
 | 31 | "/a loads on iPhone" (no UI word at all) | decided by evidence | a named page or device implies a page check; "it loads" names nothing and stays NOT VERIFIED |
 
+## The run itself must be valid (0.1.13)
+
+The verdicts above are about the evidence. They only stand if the run that produced the evidence is valid. A run is invalid when:
+
+- the code changed while the checks ran (another commit, or different uncommitted or untracked files at the end than at the start);
+- the git state of the code is unknown (not a git repository, git missing or failing, no commit yet), so nothing ties the evidence to a version;
+- any evidence could not be collected or was refused (a page check that did not run, a stale, wrong-page or wrong-commit results file).
+
+In an invalid run every claim that would be VERIFIED is NOT VERIFIED with the reason, and so is the overall result (exit code 3); a FAILED claim
+stays FAILED. This is one function (`finalize_claims`), the only place a claim's final status is decided: the report, the JSON and the console all
+read its result, and the renderer refuses to print VERIFIED for an invalid run. Tests: `tests/test_invalidation.py`.
+
 ## What the rule does not do
 
 - A text is a part only when it is quoted or is an `--expect-text` string. An unquoted phrase in a claim ("says free delivery and money back")
@@ -84,3 +96,5 @@ then several of them in one claim). The rule below covers all of them at once, a
 - Wording is read with plain patterns (device words, "all pages", "the checkout page"). A claim worded in a way no pattern matches falls back
   to the parts it does name; a tag (`[devices]`, `[text]`, `[links]`) states what kind of evidence it needs, and the clause's other words are not interpreted.
 - The check is only as good as the page checks behind it: emulated Chromium, the pages opened, the texts asked for.
+- Evidence is matched to a claim by kind and page, not by meaning: any passing test run backs a `[tests]` claim, and a tag is taken at its word.
+  The report prints the tag, the command and the output so a reader can judge. See docs/threat-review.md for every such limit.

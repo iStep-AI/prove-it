@@ -70,6 +70,17 @@ function judge(d, opts) {
   if (d.navError) problems.push(`page did not load: ${d.navError}`);
   else if (d.status === null) problems.push('no HTTP response');
   else if (d.status >= 400) problems.push(`HTTP ${d.status}`);
+  // The page that loaded must be the page that was asked for. A URL that sends the browser to another site (a login, an error
+  // page, a parking page) answers 200 there, so the numbers below would describe a different page.
+  if (!d.navError && d.requestedUrl && d.finalUrl) {
+    try {
+      const a = new URL(d.requestedUrl); const b = new URL(d.finalUrl);
+      const host = (u) => u.hostname.toLowerCase().replace(/^www\./, '');
+      const path = (u) => decodeURIComponent(u.pathname).replace(/\/+$/, '') + u.search;
+      if (host(a) !== host(b) || a.port !== b.port && a.protocol === b.protocol) problems.push(`the URL redirected to another site (${d.finalUrl}); these results describe that page, not ${d.requestedUrl}. Check the final URL itself`);
+      else if (path(a) !== path(b)) warns.push(`the URL redirected to ${d.finalUrl}; these results describe that page`);
+    } catch (e) { /* unparseable URLs are reported by the load itself */ }
+  }
   if (d.consoleErrors.length) problems.push(`${d.consoleErrors.length} console error(s): ${d.consoleErrors[0].slice(0, 140)}`);
   if (d.pageErrors.length) problems.push(`${d.pageErrors.length} uncaught page error(s): ${d.pageErrors[0].slice(0, 140)}`);
   if (d.failedRequests.length) problems.push(`${d.failedRequests.length} failed/4xx/5xx request(s): ${d.failedRequests[0].slice(0, 140)}`);

@@ -547,14 +547,14 @@ class HeaderEnvTests(unittest.TestCase):
         self.assertEqual(proof.resolve_header_env("PREVIEW_AUTH", {"PREVIEW_AUTH": "x-bypass: s3cret"}), ("x-bypass", "s3cret"))
 
     def test_value_only_in_variable(self):
-        self.assertEqual(proof.resolve_header_env("X-Bypass=TOK", {"TOK": "s3cret"}), ("X-Bypass", "s3cret"))
+        self.assertEqual(proof.resolve_header_env("X-Bypass=PROVEIT_TOK", {"PROVEIT_TOK": "s3cret"}), ("X-Bypass", "s3cret"))
 
     def test_missing_or_bad_variable_errors_without_leaking_value(self):
         with self.assertRaises(proof.ProofError) as cm:
             proof.resolve_header_env("NOPE", {})
         self.assertIn("NOPE", str(cm.exception))
         with self.assertRaises(proof.ProofError) as cm:
-            proof.resolve_header_env("TOK", {"TOK": "s3cret-no-colon"})
+            proof.resolve_header_env("PROVEIT_TOK", {"PROVEIT_TOK": "s3cret-no-colon"})
         self.assertNotIn("s3cret", str(cm.exception))
         with self.assertRaises(proof.ProofError):
             proof.resolve_header_env("not a name; rm", {})
