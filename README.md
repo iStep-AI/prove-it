@@ -99,7 +99,7 @@ Exit codes (`proof.py`): `0` all verified, `1` something failed, `3` something s
 - **A claim about how the page looks** (looks right, visible, design, aligned, readable, overlap) is NOT VERIFIED until someone has looked at the screenshots and recorded what they saw with `--saw`. **A claim that names a URL** is backed only by a check of that exact URL, for text and links as well as devices.
 - A report with no `--claim` is NOT VERIFIED (exit 3): evidence nobody claimed anything about proves nothing.
 - `--test` runs one plain command with no shell. For `&&`, pipes or `VAR=x cmd`, add `--shell`.
-- `--results FILE` reuses an earlier page check only if it is under an hour old (`--max-age`), is for the page you name (`--target-url`), and was taken at the code's current git commit. Otherwise it is refused and the page claims stay NOT VERIFIED. A fresh `--url` check is bound to its own run id, so a leftover results file from an earlier run is never used.
+- `--results FILE` reuses an earlier page check only if it is under an hour old (`--max-age`), is for the page you name (`--target-url`), and was taken at the code's current git commit with the same uncommitted changes. If the git state is unknown it is refused too (fail closed). Otherwise it is refused and the page claims stay NOT VERIFIED. A fresh `--url` check is bound to its own run id, so a leftover results file from an earlier run is never used.
 - Failures on your own origin fail a device. Failures on other sites' files (analytics, ads) are warnings.
 - Mobile browsers widen the layout to fit wide content, so `window.innerWidth` hides overflow. The check compares the page to the device's real width instead.
 - Elements in swipe rows and clipped marquees that fit the screen are not "cut off".

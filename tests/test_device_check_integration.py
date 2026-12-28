@@ -47,7 +47,7 @@ class CliWithoutBrowser(unittest.TestCase):
         r = self.run_cli("--help")
         self.assertEqual(r.returncode, 0)
         self.assertIn("--expect-text", r.stdout)
-        self.assertEqual(self.run_cli("--version").stdout.strip(), "0.1.10")
+        self.assertEqual(self.run_cli("--version").stdout.strip(), "0.1.11")
 
     def js(self, body, env=None):
         code = "const d=require(%s);%s" % (json.dumps(DEVICE_CHECK), body)
@@ -411,6 +411,46 @@ class HeaderEnvCli(unittest.TestCase):
         r = self.run_cli("http://127.0.0.1:9/", "--header-env", "PROVEIT_TEST_AUTH", env={"PROVEIT_TEST_AUTH": "s3cret-without-colon"})
         self.assertEqual(r.returncode, 2)
         self.assertNotIn("s3cret", r.stderr + r.stdout)
+
+
+@unittest.skipUnless(NODE, "node is not installed")
+class UrlIdentityAndLayoutTests(unittest.TestCase):
+    def js(self, body):
+        code = "const d=require(process.argv[1]);" + body
+        r = subprocess.run([NODE, "-e", code, DEVICE_CHECK], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    def test_page_identity_matches_proof_py(self):
+        out = self.js("const n=d.normUrl;console.log(JSON.stringify(["
+                      "n('https://x.test/About')===n('https://x.test/about'),"
+                      "n('https://x.test/#/a')===n('https://x.test/#/b'),"
+                      "n('https://X.com/')===n('https://x.com'),"
+                      "n('https://x.test/page#top')===n('https://x.test/page'),"
+                      "n('https://x.test/docs/')===n('https://x.test/docs')]))")
+        self.assertEqual(out, [False, False, True, True, False])
+
+    def test_unique_pages_keeps_hash_routes_and_case(self):
+        out = self.js("console.log(JSON.stringify(d.uniquePages(["
+                      "'https://x.test/#/a','https://x.test/#/b','https://x.test/About','https://x.test/about',"
+                      "'https://X.test/','https://x.test','https://x.test/p#one','https://x.test/p#two'])))")
+        self.assertEqual(out, ["https://x.test/#/a", "https://x.test/#/b", "https://x.test/About", "https://x.test/about",
+                               "https://X.test/", "https://x.test/p#one"])
+
+    def test_each_script_file_stays_small(self):
+        files = [DEVICE_CHECK] + [os.path.join(SCRIPTS, "lib", n) for n in os.listdir(os.path.join(SCRIPTS, "lib"))]
+        for f in files:
+            self.assertLess(os.path.getsize(f), 10 * 1024, f)
+
+    def test_skill_allowed_tools_pattern_still_matches_the_entry_script(self):
+        with open(os.path.join(HERE, "..", "skills", "prove-it", "SKILL.md"), encoding="utf-8") as f:
+            line = next(l for l in f if l.startswith("allowed-tools:"))
+        self.assertIn("Bash(node *scripts/device_check.cjs *)", line)
+        self.assertTrue(os.path.isfile(os.path.join(SCRIPTS, "device_check.cjs")))
+
+    def test_git_tree_flag_is_accepted(self):
+        out = self.js("console.log(JSON.stringify(d.parseArgs(['http://x.test/','--git-sha','abc1234','--git-dirty','--git-tree','f'.repeat(64)])))")
+        self.assertEqual((out["gitSha"], out["gitDirty"], out["gitTree"]), ("abc1234", True, "f" * 64))
 
 
 class HeaderHelperTests(unittest.TestCase):

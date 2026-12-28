@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as _dt
+import hashlib
 import json
 import os
 import re
@@ -20,9 +21,10 @@ import signal
 import subprocess
 import sys
 import time
+import urllib.parse
 import uuid
 
-VERSION = "0.1.10"
+VERSION = "0.1.11"
 DEFAULT_MAX_AGE_MIN = 60
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_DEVICE_SCRIPT = os.path.join(HERE, "device_check.cjs")
@@ -214,23 +216,56 @@ def parse_time(text):
     return t if t.tzinfo else t.replace(tzinfo=_dt.timezone.utc)
 
 
-def git_state(cwd):
-    """(full HEAD sha or None, dirty bool) for the code under test. (None, False) outside a git repo."""
+def _git(args, cwd):
+    """Run git; return stdout bytes, or None for ANY failure (git missing, not a repo, error, timeout)."""
     try:
-        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=cwd, capture_output=True, text=True, timeout=10)
-        if head.returncode != 0:
-            return None, False
-        dirty = subprocess.run(["git", "status", "--porcelain"], cwd=cwd, capture_output=True, text=True, timeout=10)
-        return head.stdout.strip(), bool(dirty.stdout.strip())
+        p = subprocess.run(["git"] + args, cwd=cwd, capture_output=True, timeout=30)
     except (OSError, subprocess.SubprocessError):
+        return None
+    return p.stdout if p.returncode == 0 else None
+
+
+def tree_fingerprint(cwd):
+    """Hash of the uncommitted changes (tracked diff + untracked files), or None when it cannot be computed."""
+    diff = _git(["diff", "HEAD", "--binary"], cwd)
+    names = _git(["ls-files", "-o", "--exclude-standard", "-z"], cwd)
+    top = _git(["rev-parse", "--show-toplevel"], cwd)
+    if diff is None or names is None or top is None:
+        return None
+    h = hashlib.sha256(diff)
+    root = top.decode("utf-8", "replace").strip()
+    for name in sorted(n for n in names.split(b"\0") if n):
+        path = os.path.join(root, name.decode("utf-8", "surrogateescape"))
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        h.update(name + b"\0" + str(st.st_size).encode() + b"\0" + str(st.st_mtime_ns).encode() + b"\0")
+    return h.hexdigest()
+
+
+def git_state(cwd):
+    """(full HEAD sha, dirty) for the code under test, where dirty is False (clean) or a fingerprint of the uncommitted
+    changes (True when they cannot be fingerprinted). (None, False) means the git state is UNKNOWN: not a repository,
+    git missing or failing, or no commit yet. Callers must treat unknown as 'cannot show the evidence is current'."""
+    head = _git(["rev-parse", "HEAD"], cwd)
+    sha = head.decode("utf-8", "replace").strip() if head else ""
+    if not re.fullmatch(r"[0-9a-f]{40,64}", sha):
         return None, False
+    status = _git(["status", "--porcelain"], cwd)
+    if status is None:
+        return None, False
+    if not status.strip():
+        return sha, False
+    return sha, tree_fingerprint(cwd) or True
 
 
 def check_results_fresh(data, targets, head=None, dirty=False, now=None, max_age_min=DEFAULT_MAX_AGE_MIN):
-    """Refuse a device_check results.json that cannot be proof of the code and page being checked NOW.
+    """Refuse a device_check results.json that cannot be proof of the code and page being checked NOW. Fails closed.
 
     It must carry its own timestamp, be recent (not older than max_age_min, not from the future), be about one of the
-    target URLs, and, when the code is in git, have been recorded at the current HEAD. Raises ProofError."""
+    target URLs, and have been recorded at the current HEAD with the same uncommitted changes (or none). When the git
+    state of the code is unknown, nothing can show that, so the results are refused. Raises ProofError."""
     if not isinstance(data, dict):
         raise ProofError("not a device_check results.json")
     now = now or _dt.datetime.now(_dt.timezone.utc)
@@ -248,15 +283,26 @@ def check_results_fresh(data, targets, head=None, dirty=False, now=None, max_age
     have = _norm_url(str(data.get("url", "")))
     if have not in [_norm_url(t) for t in targets]:
         raise ProofError(f"refused: the results are for {data.get('url')}, not the target page ({', '.join(targets)})")
-    if head:
-        sha = str(data.get("gitSha") or "")
-        if len(sha) < 7:
-            raise ProofError("refused: the results do not record the code version they were taken at. Re-run the page check "
-                             "(proof.py --url does this), or add --git-sha \"$(git rev-parse HEAD)\" to device_check.cjs")
-        if not (head.startswith(sha) or sha.startswith(head)):
-            raise ProofError(f"refused: the results were taken at commit {sha[:10]} but the code is now at {head[:10]}")
-        if dirty and data.get("gitDirty") is not True:
-            raise ProofError("refused: the code has uncommitted changes that were not present when the results were taken")
+    if not head:
+        raise ProofError("refused: the git state of the code is unknown (not a git repository, git is missing or failing, or "
+                         "there is no commit yet), so saved results cannot be shown to match this code. Run the check "
+                         "with --url instead, or run in a git checkout")
+    sha = str(data.get("gitSha") or "")
+    if len(sha) < 7:
+        raise ProofError("refused: the results do not record the code version they were taken at. Re-run the page check "
+                         "(proof.py --url does this), or add --git-sha \"$(git rev-parse HEAD)\" to device_check.cjs")
+    if not (head.startswith(sha) or sha.startswith(head)):
+        raise ProofError(f"refused: the results were taken at commit {sha[:10]} but the code is now at {head[:10]}")
+    if dirty:
+        if not isinstance(dirty, str):
+            raise ProofError("refused: the code has uncommitted changes that cannot be fingerprinted, so the results cannot "
+                             "be shown to cover them. Commit the changes and re-run the page check")
+        if data.get("gitTree") != dirty:
+            raise ProofError("refused: the code has uncommitted changes that the results do not cover (they were taken on a "
+                             "clean tree or on different changes). Re-run the page check")
+    elif data.get("gitDirty") is True:
+        raise ProofError("refused: the results were taken with uncommitted changes that are no longer in the code. "
+                         "Re-run the page check")
 
 
 def _is_text_problem(p: str) -> bool:
@@ -348,6 +394,8 @@ def run_device_check(spec: dict, out_dir: str, script: str, node: str, devices=N
     cmd = [node_bin, script, spec["url"], "--out", out_dir, "--run-id", run_id]
     if git[0]:
         cmd += ["--git-sha", git[0]] + (["--git-dirty"] if git[1] else [])
+        if isinstance(git[1], str):
+            cmd += ["--git-tree", git[1]]
     # Header values go to node through the environment, not argv (argv shows up in `ps`).
     # Plain --header values (never credentials, see secret_like_header) travel in PROVEIT_HEADERS. Credentials come only
     # from --header-env: node reads them itself from the variable the user set, so we pass the NAME and keep the
@@ -454,7 +502,20 @@ def _norm(t: str) -> str:
 
 
 def _norm_url(u: str) -> str:
-    return u.strip().split("#", 1)[0].rstrip("/.").lower()
+    """Page identity. Only the scheme and the host are case-insensitive; the path and query keep their case exactly
+    (/About and /about are different pages). A path that is exactly "/" is the same as none. A "#/route" or "#!route"
+    fragment picks a page in a hash-routed app, so it is kept; any other "#anchor" is dropped."""
+    u = (u or "").strip()
+    try:
+        p = urllib.parse.urlsplit(u)
+    except ValueError:
+        return u
+    if not p.scheme or not p.netloc:
+        return u
+    userinfo, at, hostport = p.netloc.rpartition("@")
+    path = "" if p.path == "/" else p.path
+    frag = "#" + p.fragment if p.fragment[:1] in ("/", "!") else ""
+    return f"{p.scheme.lower()}://{userinfo}{at}{hostport.lower()}{path}{'?' + p.query if p.query else ''}{frag}"
 
 
 def evidence_matches_claim(kind: str, e: dict, claim_text: str):
@@ -858,6 +919,12 @@ def main(argv=None) -> int:
         except (OSError, ValueError, ProofError) as e:
             errors.append(f"{path}: {e}")
 
+    if git[0]:  # the code must not change while the checks run, or the evidence is about two different trees
+        after = git_state(code_dir)
+        if after != git:
+            errors.append("the code changed while the checks were running (a different commit or different uncommitted "
+                          "changes than at the start), so the evidence does not describe one version of the code. Re-run")
+
     for e in evidence:  # contact sheet path for the report
         if e["kind"] == "devices" and e.get("sheet"):
             e["sheet_path"] = os.path.join(e["base_dir"], e["sheet"])
@@ -874,7 +941,9 @@ def main(argv=None) -> int:
     report = {
         "overall": None, "generated": _dt.datetime.now().strftime("%Y-%m-%d %H:%M"), "git": _git_line(args.cwd or os.getcwd()),
         "claims": claims, "evidence": evidence, "saw": args.saw, "errors": errors,
-        "not_verified": args.not_verified + auto_not_verified(evidence, args.saw, args.links),
+        "not_verified": args.not_verified + auto_not_verified(evidence, args.saw, args.links)
+        + ([] if git[0] else ["Which version of the code was checked: the git state is unknown here (not a git repository, git "
+                              "missing or failing, or no commit yet), so these results cannot be tied to a commit."]),
     }
     report["overall"] = overall_verdict(claims, evidence)
     if errors and report["overall"] == VERIFIED:

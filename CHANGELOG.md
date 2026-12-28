@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.11 (2026-12-28)
+- Security: fixes from the ClawHub scan of 0.1.10 (changed code could still pass a freshness check; distinct page URLs were treated as one).
+- Page identity: only the scheme and host ignore case. The path and query keep their case (`/About` is not `/about`), a trailing slash is dropped only when the path is exactly `/`, and `#/route` or `#!route` fragments count as different pages while plain `#anchor`s do not. Same rule in proof.py and device_check (link list).
+- Freshness fails closed: saved `--results` are refused when the git state of the code is unknown (not a repository, git missing or failing, no commit yet), when taken at another commit, or when the tree has uncommitted changes the results do not cover. Uncommitted changes are now fingerprinted (new `--git-tree`, recorded as `gitTree`), so results from one dirty tree no longer vouch for a different dirty tree. If the code changes while the checks run, the report is NOT VERIFIED.
+- device_check.cjs (33 KB) is split into a small entry script plus `scripts/lib/*.cjs` (each under 10 KB), no behavior change. `node scripts/device_check.cjs` is unchanged, so the `allowed-tools` pattern still matches.
+- Tests: 121 -> 138. Changed existing tests: freshness helper tests now pass a commit (unknown git is refused), the device profile table test reads `lib/devices.cjs`, and one assertion that `/checkout/` equals `/checkout` now expects them to differ.
+
 ## 0.1.10 (2026-12-28)
 - Security: fixes from the ClawHub scan of 0.1.9. Text evidence is now matched to the page a claim names (text found on one page can no longer verify a claim about another). A claim about how the page looks (looks, visible, design, aligned, readable, overlap, cut off) is NOT VERIFIED until someone records what they saw in the screenshots with `--saw`; measured numbers alone cannot prove it.
 - Tests added for both. One existing test claim changed from "looks right" to a measured claim ("fits without sideways scrolling"), because a looks-right claim now needs `--saw`.

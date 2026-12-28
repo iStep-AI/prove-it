@@ -3,6 +3,7 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -292,7 +293,9 @@ class EvidenceStrictnessTests(unittest.TestCase):
         self.assertEqual(proof.judge_claim("[devices] https://example.test/checkout fits on a phone", ev)["verdict"], proof.NOT_VERIFIED)
         ev2 = with_ids(proof.evidence_from_results(results(url="https://example.test/checkout"), "D"))
         self.assertEqual(proof.judge_claim("[devices] https://example.test/ fits on a phone", ev2)["verdict"], proof.NOT_VERIFIED)
-        self.assertEqual(proof.judge_claim("[devices] https://example.test/checkout/ fits on a phone", ev2)["verdict"], proof.VERIFIED)
+        # 0.1.11: only a path that is exactly "/" loses its trailing slash, so /checkout/ is not /checkout
+        self.assertEqual(proof.judge_claim("[devices] https://example.test/checkout/ fits on a phone", ev2)["verdict"], proof.NOT_VERIFIED)
+        self.assertEqual(proof.judge_claim("[devices] https://example.test/checkout fits on a phone", ev2)["verdict"], proof.VERIFIED)
 
     def _named(self, devs, url="https://example.test/"):
         return with_ids(proof.evidence_from_results(results(devs, url=url), "D"))
@@ -364,7 +367,7 @@ class EvidenceStrictnessTests(unittest.TestCase):
 
     def test_known_profiles_match_device_check(self):
         import re
-        src = read(os.path.join(HERE, "..", "skills", "prove-it", "scripts", "device_check.cjs"))
+        src = read(os.path.join(HERE, "..", "skills", "prove-it", "scripts", "lib", "devices.cjs"))
         defs = re.findall(r"^\s*'?([a-z0-9-]+)'?: \{ label: '([^']+)', kind: '([a-z]+)'", src, re.M)
         self.assertEqual(sorted(defs), sorted(proof.KNOWN_PROFILES))
 
@@ -608,10 +611,10 @@ class CliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             rp = os.path.join(d, "results.json")
             with open(rp, "w") as f:
-                json.dump(fresh(results()), f)
+                json.dump(fresh(results(), sha="a" * 40), f)
             out = os.path.join(d, "PROOF.md")
             ok = f'"{sys.executable}" -c "print(\'Ran 2 tests\')"'
-            with mock.patch.object(proof, "git_state", return_value=(None, False)):
+            with mock.patch.object(proof, "git_state", return_value=("a" * 40, False)):
                 code, stdout, _ = self.run_main(["--test", ok, "--results", rp, "--target-url", "https://example.test/", "--claim", "the mobile layout works and the tests pass", "--saw", "hero fine", "--out", out])
             self.assertEqual(code, 0, stdout)
             md = read(out)
@@ -703,9 +706,13 @@ class StaleResultsTests(unittest.TestCase):
     URL = "https://example.test/"
     HEAD = "a" * 40
 
+    def fr(self, r, **kw):
+        kw.setdefault("sha", self.HEAD)
+        return fresh(r, **kw)
+
     def ok(self, data, **kw):
         kw.setdefault("targets", [self.URL])
-        kw.setdefault("head", None)
+        kw.setdefault("head", self.HEAD)
         proof.check_results_fresh(data, **kw)
 
     def refused(self, data, text, **kw):
@@ -714,40 +721,99 @@ class StaleResultsTests(unittest.TestCase):
         self.assertIn(text, str(cm.exception))
 
     def test_recent_results_for_the_target_pass(self):
-        self.ok(fresh(results()))
+        self.ok(self.fr(results()))
 
     def test_old_results_are_refused(self):
-        self.refused(fresh(results(), minutes_ago=61), "61 minutes old")
-        self.ok(fresh(results(), minutes_ago=61), max_age_min=120)
+        self.refused(self.fr(results(), minutes_ago=61), "61 minutes old")
+        self.ok(self.fr(results(), minutes_ago=61), max_age_min=120)
 
     def test_missing_or_garbled_or_future_timestamp_is_refused(self):
-        r = fresh(results())
+        r = self.fr(results())
         del r["generatedAt"]
         self.refused(r, "no readable generatedAt")
         r["generatedAt"] = "yesterday"
         self.refused(r, "no readable generatedAt")
-        self.refused(fresh(results(), minutes_ago=-120), "future")
+        self.refused(self.fr(results(), minutes_ago=-120), "future")
 
     def test_results_for_another_page_are_refused(self):
-        self.refused(fresh(results(url="https://other.test/")), "not the target page")
+        self.refused(self.fr(results(url="https://other.test/")), "not the target page")
 
     def test_results_need_a_stated_target(self):
-        self.refused(fresh(results()), "say which page", targets=[])
+        self.refused(self.fr(results()), "say which page", targets=[])
 
     def test_results_must_match_current_commit(self):
-        self.ok(fresh(results(), sha=self.HEAD), head=self.HEAD)
-        self.ok(fresh(results(), sha=self.HEAD[:10]), head=self.HEAD)
-        self.refused(fresh(results(), sha="b" * 40), "taken at commit", head=self.HEAD)
-        self.refused(fresh(results()), "do not record the code version", head=self.HEAD)
+        self.ok(self.fr(results(), sha=self.HEAD), head=self.HEAD)
+        self.ok(self.fr(results(), sha=self.HEAD[:10]), head=self.HEAD)
+        self.refused(self.fr(results(), sha="b" * 40), "taken at commit", head=self.HEAD)
+        self.refused(self.fr(results(), sha=None), "do not record the code version", head=self.HEAD)
+
+    TREE = "c" * 64
 
     def test_clean_results_do_not_vouch_for_a_dirty_tree(self):
-        self.refused(fresh(results(), sha=self.HEAD, dirty=False), "uncommitted changes", head=self.HEAD, dirty=True)
-        self.ok(fresh(results(), sha=self.HEAD, dirty=True), head=self.HEAD, dirty=True)
+        self.refused(self.fr(results(), dirty=False), "uncommitted changes", head=self.HEAD, dirty=self.TREE)
+
+    def test_dirty_results_only_vouch_for_the_same_uncommitted_changes(self):
+        r = self.fr(results(), dirty=True)
+        r["gitTree"] = self.TREE
+        self.ok(r, head=self.HEAD, dirty=self.TREE)
+        self.refused(r, "do not cover", head=self.HEAD, dirty="d" * 64)
+        no_tree = self.fr(results(), dirty=True)  # dirty, but no fingerprint of what was dirty
+        self.refused(no_tree, "do not cover", head=self.HEAD, dirty=self.TREE)
+
+    def test_uncommitted_changes_that_cannot_be_fingerprinted_are_refused(self):
+        r = self.fr(results(), dirty=True)
+        r["gitTree"] = self.TREE
+        self.refused(r, "cannot be fingerprinted", head=self.HEAD, dirty=True)
+
+    def test_results_from_a_dirty_tree_do_not_vouch_for_a_clean_one(self):
+        r = self.fr(results(), dirty=True)
+        r["gitTree"] = self.TREE
+        self.refused(r, "no longer in the code", head=self.HEAD, dirty=False)
+
+    def test_unknown_git_state_fails_closed(self):
+        self.refused(self.fr(results()), "git state of the code is unknown", head=None)
+        self.refused(self.fr(results(), sha=None), "git state of the code is unknown", head=None)
+        self.refused(self.fr(results()), "git state of the code is unknown", head="")
+
+    def test_unknown_git_state_reasons_from_a_real_checkout_state(self):
+        with tempfile.TemporaryDirectory() as top, mock.patch.dict(os.environ, {"GIT_CEILING_DIRECTORIES": top}):
+            d = os.path.join(top, "work")  # the ceiling keeps git from finding a repository above the scratch folder
+            os.makedirs(d)
+            self.assertEqual(proof.git_state(d), (None, False))  # not a repository
+            subprocess.run(["git", "init", "-q"], cwd=d, check=True)
+            self.assertEqual(proof.git_state(d), (None, False))  # no commit yet
+        with mock.patch.object(proof.subprocess, "run", side_effect=FileNotFoundError("git")):
+            self.assertEqual(proof.git_state("."), (None, False))  # git missing
+        with mock.patch.object(proof.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=b"not-a-sha\n")):
+            self.assertEqual(proof.git_state("."), (None, False))  # detached/garbled: no usable sha
+        bad = [mock.Mock(returncode=0, stdout=b"a" * 40 + b"\n"), mock.Mock(returncode=128, stdout=b"")]
+        with mock.patch.object(proof.subprocess, "run", side_effect=bad):
+            self.assertEqual(proof.git_state("."), (None, False))  # git status failed
+
+    def test_git_state_fingerprints_uncommitted_changes(self):
+        env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+        with tempfile.TemporaryDirectory() as d:
+            def git(*a):
+                subprocess.run(["git", *a], cwd=d, check=True, env=env, capture_output=True)
+            git("init", "-q")
+            write(os.path.join(d, "a.txt"), "one")
+            git("add", "."); git("commit", "-qm", "x")
+            sha, dirty = proof.git_state(d)
+            self.assertEqual((len(sha), dirty), (40, False))
+            write(os.path.join(d, "a.txt"), "two")
+            _, d1 = proof.git_state(d)
+            self.assertTrue(isinstance(d1, str) and len(d1) == 64)
+            self.assertEqual(proof.git_state(d)[1], d1)  # stable while nothing changes
+            write(os.path.join(d, "a.txt"), "three")
+            self.assertNotEqual(proof.git_state(d)[1], d1)  # a further edit is a different tree
+            git("checkout", "a.txt")
+            write(os.path.join(d, "new.txt"), "untracked")
+            self.assertTrue(isinstance(proof.git_state(d)[1], str))  # untracked files count as changes
 
     def test_cli_refuses_stale_results_and_the_claim_stays_not_verified(self):
         with tempfile.TemporaryDirectory() as d:
             rp = os.path.join(d, "results.json")
-            write(rp, json.dumps(fresh(results(), minutes_ago=300)))
+            write(rp, json.dumps(self.fr(results(), minutes_ago=300)))
             out, err = io.StringIO(), io.StringIO()
             with mock.patch.object(proof, "git_state", return_value=(None, False)), \
                     contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -761,13 +827,68 @@ class StaleResultsTests(unittest.TestCase):
     def test_cli_refuses_results_from_another_commit(self):
         with tempfile.TemporaryDirectory() as d:
             rp = os.path.join(d, "results.json")
-            write(rp, json.dumps(fresh(results(), sha="b" * 40)))
+            write(rp, json.dumps(self.fr(results(), sha="b" * 40)))
             out, err = io.StringIO(), io.StringIO()
             with mock.patch.object(proof, "git_state", return_value=(self.HEAD, False)), \
                     contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 code = proof.main(["--results", rp, "--target-url", self.URL, "--claim", "[devices] the page fits on a phone", "--out", os.path.join(d, "P.md")])
             self.assertEqual(code, 3)
             self.assertIn("refused: the results were taken at commit", read(os.path.join(d, "P.md")))
+
+    def test_cli_results_in_an_unknown_git_state_stay_not_verified(self):
+        with tempfile.TemporaryDirectory() as d:
+            rp = os.path.join(d, "results.json")
+            write(rp, json.dumps(fresh(results(), sha="a" * 40)))
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(proof, "git_state", return_value=(None, False)), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = proof.main(["--results", rp, "--target-url", self.URL, "--claim", "[devices] the page fits on a phone", "--out", os.path.join(d, "P.md")])
+            self.assertEqual(code, 3)
+            md = read(os.path.join(d, "P.md"))
+            self.assertIn("git state of the code is unknown", md)
+            self.assertNotIn("### VERIFIED", md)
+
+    def test_cli_code_that_changes_during_the_run_is_not_verified(self):
+        with tempfile.TemporaryDirectory() as d:
+            ok = f'"{sys.executable}" -c "print(\'Ran 2 tests\')"'
+            states = [("a" * 40, False), ("b" * 40, False)]
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(proof, "git_state", side_effect=states), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = proof.main(["--test", ok, "--claim", "[tests] the tests pass", "--out", os.path.join(d, "P.md")])
+            self.assertEqual(code, 3)
+            self.assertIn("the code changed while the checks were running", read(os.path.join(d, "P.md")))
+
+
+class UrlIdentityTests(unittest.TestCase):
+    def test_only_scheme_and_host_are_case_insensitive(self):
+        n = proof._norm_url
+        self.assertNotEqual(n("https://x.test/About"), n("https://x.test/about"))
+        self.assertNotEqual(n("https://x.test/p?Q=A"), n("https://x.test/p?q=a"))
+        self.assertEqual(n("HTTPS://X.Com/"), n("https://x.com"))
+        self.assertEqual(n("https://X.com/"), n("https://x.com"))
+
+    def test_trailing_slash_only_when_the_path_is_exactly_slash(self):
+        n = proof._norm_url
+        self.assertEqual(n("https://x.test/"), n("https://x.test"))
+        self.assertNotEqual(n("https://x.test/docs/"), n("https://x.test/docs"))
+
+    def test_hash_routes_are_distinct_pages_and_plain_anchors_are_not(self):
+        n = proof._norm_url
+        self.assertNotEqual(n("https://x.test/#/a"), n("https://x.test/#/b"))
+        self.assertNotEqual(n("https://x.test/#!a"), n("https://x.test/#!b"))
+        self.assertEqual(n("https://x.test/page#top"), n("https://x.test/page"))
+        self.assertEqual(n("https://x.test/page#top"), n("https://x.test/page#bottom"))
+
+    def test_claim_naming_a_different_case_or_route_does_not_match_the_checked_page(self):
+        e = {"kind": "devices", "id": "D1", "url": "https://x.test/About"}
+        ok, _ = proof.evidence_matches_claim("devices", e, "[devices] https://x.test/About works on iPhone")
+        self.assertTrue(ok)
+        ok, _ = proof.evidence_matches_claim("devices", e, "[devices] https://x.test/about works on iPhone")
+        self.assertFalse(ok)
+        e2 = {"kind": "devices", "id": "D1", "url": "https://x.test/#/a"}
+        ok, _ = proof.evidence_matches_claim("devices", e2, "[devices] https://x.test/#/b works on iPhone")
+        self.assertFalse(ok)
 
 
 class FreshRunBindingTests(unittest.TestCase):
