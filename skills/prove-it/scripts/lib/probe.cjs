@@ -81,7 +81,10 @@ function judge(d, opts) {
       else if (path(a) !== path(b)) warns.push(`the URL redirected to ${d.finalUrl}; these results describe that page`);
     } catch (e) { /* unparseable URLs are reported by the load itself */ }
   }
-  if ((d.refusedRequests || []).length) problems.push(`prove-it refused ${d.refusedRequests.length} request(s) to internal addresses (this page, or a redirect from it, tried to reach this machine's network): ${d.refusedRequests[0].url.slice(0, 100)} (${d.refusedRequests[0].reason})`);
+  const refusedInternal = (d.refusedRequests || []).filter((x) => x.kind !== 'other-site');
+  const refusedOther = (d.refusedRequests || []).filter((x) => x.kind === 'other-site');
+  if (refusedInternal.length) problems.push(`prove-it refused ${refusedInternal.length} request(s) to internal addresses (this page, or a redirect from it, tried to reach this machine's network): ${refusedInternal[0].url.slice(0, 100)} (${refusedInternal[0].reason})`);
+  if (refusedOther.length) problems.push(`prove-it did not load ${refusedOther.length} request(s) to other sites (${[...new Set(refusedOther.map((x) => x.url.replace(/^https?:\/\//, '').replace(/[:/].*$/, '')))].slice(0, 4).join(', ')}), so the page was not seen as a visitor sees it. Run again with --external-links to load them (addresses are still checked)`);
   if (d.consoleErrors.length) problems.push(`${d.consoleErrors.length} console error(s): ${d.consoleErrors[0].slice(0, 140)}`);
   if (d.pageErrors.length) problems.push(`${d.pageErrors.length} uncaught page error(s): ${d.pageErrors[0].slice(0, 140)}`);
   if (d.failedRequests.length) problems.push(`${d.failedRequests.length} failed/4xx/5xx request(s): ${d.failedRequests[0].slice(0, 140)}`);

@@ -23,10 +23,13 @@ Options:
   --links             Also GET every same-origin link found on the page (max --max-links) and report 4xx/5xx. Redirects are
                       followed (max 5) only while they stay on the same origin; a redirect to another origin is reported as
                       "not checked" (unverified), never followed. Response bodies are never read.
-  --external-links    With --links, include links to other sites too. Those hops (and any redirect to another host) are
-                      refused when the host is loopback, private (10/8, 172.16/12, 192.168/16, fc00::/7), link-local
-                      (169.254/16, fe80::/10), cloud metadata, a reserved range, or a .local/.internal name, judged on the
-                      name and on every address it resolves to when connecting. Refused links are reported, not counted as OK.
+  --external-links    Let the check reach other sites than the one you named. Without it, the browser loads only the named
+                      site (www. counts as the same site); a request to another host is blocked and the device FAILS with
+                      the host names, so you know the page was not fully loaded. With --links, links to other sites are
+                      checked too. With it, other sites are still refused when the host is loopback, private, link-local,
+                      cloud metadata, CGNAT, multicast, a reserved range or a .local/.internal name, judged on the name and
+                      on every address it resolves to. A public page's browser traffic all goes through a local proxy that
+                      resolves each name once and connects to the address it judged. Refused links are reported, not counted as OK.
   --max-links N       Link check cap (default 25).
   --wait MS           Extra wait after load for intros and late scripts (default 3000).
   --no-scroll         Do not scroll the page once before measuring (default: scroll so lazy content renders).

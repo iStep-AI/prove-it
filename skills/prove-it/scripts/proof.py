@@ -24,7 +24,7 @@ import time
 import urllib.parse
 import uuid
 
-VERSION = "0.1.14"
+VERSION = "0.1.15"
 DEFAULT_MAX_AGE_MIN = 60
 MAX_AGE_LIMIT_MIN = 24 * 60
 HERE = os.path.dirname(os.path.abspath(__file__))

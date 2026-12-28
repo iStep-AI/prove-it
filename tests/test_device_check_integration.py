@@ -59,7 +59,7 @@ class CliWithoutBrowser(unittest.TestCase):
         r = self.run_cli("--help")
         self.assertEqual(r.returncode, 0)
         self.assertIn("--expect-text", r.stdout)
-        self.assertEqual(self.run_cli("--version").stdout.strip(), "0.1.14")
+        self.assertEqual(self.run_cli("--version").stdout.strip(), "0.1.15")
 
     def js(self, body, env=None):
         code = "const d=require(%s);%s" % (json.dumps(DEVICE_CHECK), body)

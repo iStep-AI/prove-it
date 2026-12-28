@@ -279,22 +279,22 @@ class WholeToolSsrf(unittest.TestCase):
 @unittest.skipUnless(playwright_ready(), "Playwright + Chromium not available")
 class PublicPageCannotProbeInternalAddresses(unittest.TestCase):
     """A page on a public host must not be able to make this machine call loopback / private / metadata addresses; a page the user
-    put on localhost is exempt. `public.test` is mapped to 127.0.0.1 inside the test browser only, so no network is needed."""
+    put on localhost is exempt. `public.test` answers a public address (a stand-in for DNS) and its connection is sent to a local test server, so no network is needed. Since 0.1.15 the protection is the egress proxy."""
 
     def run_check(self, page_url, out):
+        eg = os.path.join(SCRIPTS, "lib", "egressproxy.cjs")
         code = f"""
-          const dns=require('dns');  // the guard fetches from node: make node (not only Chromium) map public.test to this machine
-          const lk=dns.lookup;
-          dns.lookup=(h,o,cb)=>{{if(typeof o==='function'){{cb=o;o={{}};}} if(h==='public.test')return o&&o.all?cb(null,[{{address:'127.0.0.1',family:4}}]):cb(null,'127.0.0.1',4); return lk(h,o,cb);}};
-          const plk=dns.promises.lookup;
-          dns.promises.lookup=async(h,o)=>h==='public.test'?(o&&o.all?[{{address:'127.0.0.1',family:4}}]:{{address:'127.0.0.1',family:4}}):plk(h,o);
           const pw=require(process.env.PLAYWRIGHT_PATH||'playwright');
           const {{checkDevice}}=require({json.dumps(os.path.join(SCRIPTS, "lib", "check.cjs"))});
+          const {{startEgressProxy,isPublicTarget}}=require({json.dumps(eg)});
           (async()=>{{
-            const b=await pw.chromium.launch({{args:['--host-resolver-rules=MAP public.test 127.0.0.1']}});
-            const resolve=async(h)=>{{if(h==='public.test')return ['93.184.216.34'];const e=new Error('nx');e.code='ENOTFOUND';throw e;}};  // what the guard is told DNS says
-            const r=await checkDevice(pw,b,'desktop',{json.dumps(page_url)},{{headers:{{}},expect:[],scroll:false,wait:300,timeout:30000,out:{json.dumps(out)},strict:false,_resolve:resolve}});
-            await b.close();
+            // what DNS says: public.test is a public address, and the last step of the connection is sent to this machine's test server
+            const lookup=async(h)=>{{if(h==='public.test')return [{{address:'93.184.216.34',family:4}}];const e=new Error('nx');e.code='ENOTFOUND';throw e;}};
+            const url={json.dumps(page_url)};
+            const egress=await isPublicTarget(url,lookup)?await startEgressProxy({{target:url,lookup,dial:(a,p)=>({{host:'127.0.0.1',port:p}})}}):null;
+            const b=await pw.chromium.launch(egress?{{args:egress.launchArgs}}:{{}});
+            const r=await checkDevice(pw,b,'desktop',url,{{headers:{{}},expect:[],scroll:false,wait:300,timeout:30000,out:{json.dumps(out)},strict:false,_lookup:lookup,_egress:egress}});
+            await b.close();if(egress)await egress.close();
             console.log(JSON.stringify({{third:r.thirdPartyIssues,failed:r.failedRequests,status:r.status,navError:r.navError,refused:r.refusedRequests}}));
           }})().catch(e=>{{console.error(e);process.exit(1)}})"""
         r = subprocess.run([NODE, "-e", code], capture_output=True, text=True, timeout=120)

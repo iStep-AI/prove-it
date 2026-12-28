@@ -15,6 +15,7 @@ const { loadPlaywright } = require('./lib/playwright.cjs');
 const { parseArgs } = require('./lib/args.cjs');
 const { judge } = require('./lib/probe.cjs');
 const { checkDevice, checkLinks } = require('./lib/check.cjs');
+const { startEgressProxy, isPublicTarget } = require('./lib/egressproxy.cjs');
 const { contactSheet } = require('./lib/sheet.cjs');
 const { headersFor, envHeaders, headerFromEnv, withoutHeaders, isLocalHost } = require('./lib/headers.cjs');
 const { normUrl, uniquePages } = require('./lib/urlid.cjs');
@@ -48,8 +49,20 @@ async function main() {
   let pw;
   try { pw = loadPlaywright(); } catch (e) { console.error(e.message); return 2; }
   fs.mkdirSync(opts.out, { recursive: true });
+  // A page on a public host: the browser sends EVERYTHING (loopback included) through the egress proxy, which judges and connects
+  // each request (lib/egressproxy.cjs). If the proxy cannot start, nothing is checked. A page on localhost or a private network
+  // is not proxied: the user asked to test it.
+  let egress = null;
+  if (await isPublicTarget(opts.url)) {
+    try { egress = await startEgressProxy({ target: opts.url, externalLinks: opts.externalLinks }); } catch (e) {
+      console.error('error: ' + e.message + '\n  The page was not opened: a public page is only checked through the egress proxy (fail closed).');
+      return 2;
+    }
+    opts._egress = egress;
+  }
   let browser;
-  try { browser = await pw.chromium.launch(); } catch (e) {
+  try { browser = await pw.chromium.launch(egress ? { args: egress.launchArgs } : {}); } catch (e) {
+    if (egress) await egress.close();
     console.error('Could not start Chromium: ' + String(e.message).split('\n')[0] + '\n  Run: npx playwright@1.62.1 install chromium');
     return 2;
   }
@@ -70,6 +83,7 @@ async function main() {
     if (opts.sheet) results.contactSheet = await contactSheet(pw, browser, results, opts.out);
   } finally {
     await browser.close();
+    if (egress) await egress.close();
   }
   fs.writeFileSync(path.join(opts.out, 'results.json'), JSON.stringify(results, null, 2));
 

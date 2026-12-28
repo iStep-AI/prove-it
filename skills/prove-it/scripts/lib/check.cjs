@@ -7,21 +7,24 @@ const { DEVICE_DEFS, contextOptions } = require('./devices.cjs');
 const { attachHeaders, headersFor } = require('./headers.cjs');
 const { pageProbe, judge, autoScroll } = require('./probe.cjs');
 const { checkLink } = require('./netguard.cjs');
-const { refuseReason, guardRoutes, resolveNavigation } = require('./browserguard.cjs');
+const { isPublicTarget } = require('./egressproxy.cjs');
 
 async function checkDevice(pw, browser, id, url, opts) {
   const def = DEVICE_DEFS[id];
   const ctxOpts = contextOptions(pw, def);
   const origin = new URL(url).origin;
-  const resolve = opts._resolve; // internal: lets the tests stand in for DNS; no command-line option sets it
-  // A page on a public host has no business calling loopback, private or metadata addresses on THIS machine's network, so every
-  // request it makes (and every redirect hop) is judged by browserguard.cjs. A page the user named on localhost or a private
-  // network is exempt (they asked to test it, and it calls its own API there).
-  const guarded = !(await refuseReason(url, resolve));
-  const ctx = await browser.newContext({ ...ctxOpts, ignoreHTTPSErrors: false, ...(guarded ? { serviceWorkers: 'block' } : {}) });
+  // A page on a public host has no business calling loopback, private or metadata addresses on THIS machine's network. For such a
+  // page the browser was started pointing at the egress proxy (egressproxy.cjs), which judges and connects every request, so the
+  // context here is built on it. If the proxy is missing the check does not run (fail closed). A page the user named on localhost
+  // or a private network is not proxied (they asked to test it, and it calls its own API there).
+  const lookup = opts._lookup; // internal: lets the tests stand in for DNS; no command-line option sets it
+  const egress = opts._egress || null;
+  const publicTarget = await isPublicTarget(url, lookup);
+  if (publicTarget && !egress) throw new Error('refused: no egress proxy for a public page, so the check does not run (fail closed)');
+  const ctx = await browser.newContext({ ...ctxOpts, ignoreHTTPSErrors: false, ...(egress ? { serviceWorkers: 'block', proxy: { server: egress.url } } : {}) });
   const refused = [];
-  if (guarded) await guardRoutes(ctx, { origin, headers: opts.headers, resolve, onRefuse: (x) => refused.push(x) });
-  else await attachHeaders(ctx, origin, opts.headers);
+  if (egress) egress.take(); // refusals of an earlier device are not this device's
+  await attachHeaders(ctx, origin, opts.headers); // the header you gave goes to the page's own origin only; a no-op without one
   const page = await ctx.newPage();
   const rec = {
     id, label: def.label, kind: def.kind, requestedUrl: url,
@@ -53,14 +56,7 @@ async function checkDevice(pw, browser, id, url, opts) {
   let probe = null;
   const t0 = Date.now();
   try {
-    let target = url;
-    if (guarded) { // open the page at the URL it really lands on (hops judged by hand), so the results describe that URL
-      const nav = await resolveNavigation(ctx, url, { origin, headers: opts.headers, resolve });
-      if (nav.refused) { refused.push(nav.refused); throw new Error(`refused: ${nav.refused.url} (${nav.refused.reason})`); }
-      if (nav.error && /too many redirects/.test(nav.error)) throw new Error(nav.error);
-      target = nav.url;
-    }
-    const resp = await page.goto(target, { waitUntil: 'load', timeout: opts.timeout });
+    const resp = await page.goto(url, { waitUntil: 'load', timeout: opts.timeout });
     rec.loadMs = Date.now() - t0;
     rec.status = resp ? resp.status() : null;
     rec.finalUrl = page.url();
@@ -94,6 +90,13 @@ async function checkDevice(pw, browser, id, url, opts) {
     rec.fold = `${id}-fold.png`;
     await page.screenshot({ path: path.join(dir, rec.fold), fullPage: false, scale: 'css' });
   } catch (e) { rec.fold = null; }
+  if (egress) {
+    refused.push(...egress.take()); // everything the page tried, up to now
+    // A blocked tunnel looks like a network error to the browser; say what really happened.
+    const landedOnRefusal = refused.find((x) => x.url === rec.finalUrl); // a refused redirect target is shown by the browser as our 403 page
+    if (rec.navError && refused.length) rec.navError = `refused: ${refused[0].url} (${refused[0].reason})`;
+    else if (landedOnRefusal) rec.navError = `refused: ${landedOnRefusal.url} (${landedOnRefusal.reason})`;
+  }
   await ctx.close();
   return judge(rec, opts);
 }
