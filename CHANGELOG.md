@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.1.9 (2026-12-28)
+- Security: same fix as 0.1.8 (device claims are backed only by the named device), republished without the Python bytecode file that ClawHub refuses to scan (0.1.8 never became public).
+
 ## 0.1.8 (2026-12-28)
 - Security: fixes from the skills.sh Snyk audit and the ClawHub scan (a claim that names a device is now backed only by that device).
 - Fixed: device evidence was matched to a claim by kind and URL only, so a passing desktop-only check could mark an iPhone claim VERIFIED. A claim naming a device or class (iPhone, iPad, Android, phone, tablet, mobile, desktop, or a profile like iPhone 15 Pro Max or Pixel 7) is now VERIFIED only by a passing check on that device. A claim naming several devices needs each. A fail on a named device makes the claim FAILED; a named device that was never checked leaves it NOT VERIFIED.

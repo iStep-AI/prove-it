@@ -22,7 +22,7 @@ import sys
 import time
 import uuid
 
-VERSION = "0.1.8"
+VERSION = "0.1.9"
 DEFAULT_MAX_AGE_MIN = 60
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_DEVICE_SCRIPT = os.path.join(HERE, "device_check.cjs")
