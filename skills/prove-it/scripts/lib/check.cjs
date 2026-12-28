@@ -83,9 +83,13 @@ async function checkDevice(pw, browser, id, url, opts) {
 
 async function checkLinks(pw, browser, url, linkList, opts) {
   const origin = new URL(url).origin;
-  const todo = linkList.filter((l) => opts.externalLinks || new URL(l).origin === origin).slice(0, opts.maxLinks);
+  const eligible = linkList.filter((l) => opts.externalLinks || new URL(l).origin === origin);
+  const todo = eligible.slice(0, opts.maxLinks);
   const ctx = await browser.newContext();
-  const out = { checked: todo.length, skipped: Math.max(0, linkList.length - todo.length), broken: [], results: [] };
+  // truncated: links that were eligible but not checked because of the cap (--max-links). A claim about "all links" is only
+  // provable when this is 0. external: other-site links that were not checked because --external-links was not given.
+  const out = { checked: todo.length, skipped: Math.max(0, linkList.length - todo.length), truncated: eligible.length - todo.length,
+    external: linkList.length - eligible.length, broken: [], results: [] };
   for (const l of todo) {
     let status = null; let error = null;
     try {

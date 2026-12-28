@@ -24,7 +24,7 @@ import time
 import urllib.parse
 import uuid
 
-VERSION = "0.1.11"
+VERSION = "0.1.12"
 DEFAULT_MAX_AGE_MIN = 60
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_DEVICE_SCRIPT = os.path.join(HERE, "device_check.cjs")
@@ -345,24 +345,31 @@ def evidence_from_results(data, label_prefix: str, base_dir: str = "") -> list:
                 "failed_device_ids": [d["id"] for d in devs if d["verdict"] == "fail"]})
     texts = {}
     for d in devs:
+        stub = {"id": d["id"], "label": d.get("label", d["id"]), "kind": d.get("kind")}
         for e in d.get("expectText", []) or []:
-            texts.setdefault(e.get("text", "?"), []).append((d.get("label", d["id"]), bool(e.get("found"))))
+            texts.setdefault(e.get("text", "?"), []).append(dict(stub, found=bool(e.get("found"))))
     if texts:
-        missing = {t: [lab for lab, ok in v if not ok] for t, v in texts.items()}
+        missing = {t: [x["label"] for x in v if not x["found"]] for t, v in texts.items()}
         miss = {t: m for t, m in missing.items() if m}
         out.append({"kind": "text", "url": r["url"], "status": "failed" if miss else "passed",
                     "reason": ("; ".join(f'"{t}" missing on {", ".join(m)}' for t, m in miss.items())
                                if miss else f"{len(texts)} expected text(s) found on every device"),
-                    "texts": list(texts)})
+                    "texts": list(texts),
+                    # one entry per text, with where it was and was not found: a claim is judged on the texts it names
+                    "text_results": [{"text": t, "ok": all(x["found"] for x in v), "devices": v} for t, v in texts.items()]})
     lk = r["links"]
     if isinstance(lk, dict) and "checked" in lk:
         broken = lk.get("broken", []) or []
+        trunc = lk.get("truncated")
+        crawl = {"truncated": trunc if isinstance(trunc, int) and not isinstance(trunc, bool) and trunc >= 0 else None,
+                 "external": lk.get("external") if isinstance(lk.get("external"), int) else None,
+                 "crawl_urls": [x.get("url") for x in (lk.get("results") or []) if isinstance(x, dict) and x.get("url")]}
         if lk["checked"] == 0:
-            out.append({"kind": "links", "url": r["url"], "status": "empty", "reason": "no links were checked", "broken": []})
+            out.append({"kind": "links", "url": r["url"], "status": "empty", "reason": "no links were checked", "broken": [], **crawl})
         else:
             out.append({"kind": "links", "url": r["url"], "status": "failed" if broken else "passed",
                         "reason": (f"{len(broken)} of {lk['checked']} links broken" if broken else f"{lk['checked']} links OK"),
-                        "broken": broken})
+                        "broken": broken, **crawl})
     return out
 
 
@@ -493,8 +500,25 @@ def required_kinds(tags, text, present_kinds):
 # prove these: someone has to look at the screenshots and say what they saw (--saw).
 VISUAL_WORDS = re.compile(r"\b(looks?|looking|appearance|appears?|visual(?:ly)?|visible|design|aligned|alignment|colou?rs?|styled?|"
                           r"styling|readable|legible|overlap\w*|cut off|clipped|hidden|covered|pretty|beautiful)\b", re.I)
+# "all pages", "every page", "the whole site", "site-wide": a claim about a set that this tool cannot list.
+SITE_SCOPE = re.compile(r"\b(?:all|every|each)\s+(?:(?:of\s+)?(?:the|our|my|its|your)\s+)?(?:[\w-]+\s+){0,2}?(?:pages?|routes?|sites?|websites?|urls?)\b|"
+                        r"\b(?:whole|entire)\s+(?:[\w-]+\s+)?(?:sites?|websites?)\b|\bsite-?wide\b|\bacross\s+the\s+(?:whole\s+|entire\s+)?(?:site|website)\b", re.I)
 _URL_RE = re.compile(r"https?://[^\s)\]>\"'`,]+", re.I)
-_QUOTED_RE = re.compile(r"\"([^\"]+)\"|\u201c([^\u201d]+)\u201d|'([^']{3,})'")
+_QUOTED_RE = re.compile(r"\"([^\"]+)\"|“([^”]+)”|(?<!\w)'([^'\n]{3,}?)'(?!\w)")
+# A path named in a claim: starts at a word boundary with "/", so "and/or", "iOS/Android" and "src/app.py" are not paths.
+_PATH_RE = re.compile(r"(?<![\w/.:@~%#?=&+-])(/[A-Za-z0-9_~%+\-][A-Za-z0-9_~%+\-./]*(?:\?[^\s,;)\]'\"`]*)?(?:#[/!][^\s,;)\]'\"`]*)?)")
+
+
+# A page named in words: "the checkout page", "the home page". The word must show up in the path of a page that was checked.
+_PAGE_WORD = re.compile(r"\b([A-Za-z][A-Za-z0-9-]+(?:(?:\s*,\s*|\s+and\s+|\s*&\s*)[A-Za-z][A-Za-z0-9-]+){0,3})\s+(?:pages?|screens?|views?)\b", re.I)
+_HOME_WORDS = ("home", "landing", "index", "front", "main", "start")
+_HOME_PAGE = re.compile(r"\b(?:home\s?page|(?:home|landing|index|front|main|start)\s+page)\b", re.I)
+_NOT_A_PAGE_NAME = set(("the a an this that these those each every all any whole entire full same other another next previous first last "
+                        "new old current live staging preview local web single its our your my their one two both blank empty white "
+                        "black broken error loading rendered responsive mobile desktop tablet phone iphone ipad android pixel ios "
+                        "tests test unit integration e2e small large big narrow wide tall long short scrolled final test demo home landing index front main start above below following").split())
+# "no longer says", "is not on the page", "removed": the tool checks that a text IS on the page and cannot show that it is gone.
+_NEGATION = re.compile(r"\b(?:no longer|not|never|without|removed?|gone|absent|missing|nothing|none|no)\b|n't\b", re.I)
 
 
 def _norm(t: str) -> str:
@@ -518,25 +542,114 @@ def _norm_url(u: str) -> str:
     return f"{p.scheme.lower()}://{userinfo}{at}{hostport.lower()}{path}{'?' + p.query if p.query else ''}{frag}"
 
 
-def evidence_matches_claim(kind: str, e: dict, claim_text: str):
-    """Does this evidence actually speak about this claim? Returns (matches, why_not).
+def _path_key(u: str) -> str:
+    """The page identity without the host, for a claim that names only a path (/a, /checkout?step=2). Same rules as _norm_url."""
+    try:
+        p = urllib.parse.urlsplit((u or "").strip())
+    except ValueError:
+        return ""
+    frag = "#" + p.fragment if p.fragment[:1] in ("/", "!") else ""
+    return (p.path or "/") + ("?" + p.query if p.query else "") + frag
 
-    text: the claim must contain one of the --expect-text strings (or quote it), so a banner that was checked cannot
-          vouch for an unrelated sentence. devices/links: a URL named in the claim must be one that was checked.
-    """
-    claim_n = _norm(claim_text)
-    if kind in ("text", "devices", "links"):
-        named = [_norm_url(u) for u in _URL_RE.findall(claim_text)]
-        if named and e.get("url") and _norm_url(e["url"]) not in named:
-            # the exact page that was checked, not a parent or a child of it: text found on one page says nothing about another
-            return False, f"{e['id']} {kind}: the claim names a different page than the one checked ({e.get('url', '?')})"
-    if kind == "text":
-        texts = [_norm(t) for t in e.get("texts", [])]
-        quoted = [_norm(next(g for g in m.groups() if g)) for m in _QUOTED_RE.finditer(claim_text)]
-        if any(t and (t in claim_n) for t in texts) or any(q in texts for q in quoted):
-            return True, ""
-        return False, f"{e['id']} text: the claim does not contain any checked text ({', '.join(repr(t) for t in e.get('texts', []))})"
+
+def claim_urls(text: str) -> list:
+    """URLs written in a claim, without the full stop or comma that ended the sentence."""
+    return [m.rstrip(".,;:!?") for m in _URL_RE.findall(text or "")]
+
+
+def _bare(text: str) -> str:
+    """The claim with its URLs, quoted strings and paths blanked out, so words inside them are not read as claim wording."""
+    return _PATH_RE.sub(" ", _QUOTED_RE.sub(" ", _URL_RE.sub(" ", text or "")))
+
+
+def named_pages(text: str) -> list:
+    """Every page a claim names: [{"type": "url"|"path", "key": identity, "label": as written}, ...] (no duplicates)."""
+    pages, seen = [], set()
+
+    def add(kind, key, label):
+        if (kind, key) not in seen:
+            seen.add((kind, key))
+            pages.append({"type": kind, "key": key, "label": label})
+    for u in claim_urls(text):
+        add("url", _norm_url(u), u)
+    plain = _QUOTED_RE.sub(" ", _URL_RE.sub(" ", text or ""))
+    for m in _PATH_RE.finditer(plain):
+        raw = m.group(1).rstrip(".,;:!?")
+        if len(raw) > 1:
+            add("path", _path_key(raw), raw)
+    plain = _PATH_RE.sub(" ", plain)
+    if _HOME_PAGE.search(plain):
+        add("home", "/", "the home page")
+    for m in _PAGE_WORD.finditer(plain):
+        for word in re.split(r"\s*,\s*|\s+and\s+|\s*&\s*", m.group(1).lower()):
+            if word in _HOME_WORDS and re.search(r"\b" + word + r"\s+pages?\b", m.group(0), re.I) and len(m.group(1).split()) == 1:
+                add("home", "/", "the home page")
+            elif word in _HOME_WORDS and len(m.group(1).split()) > 1:
+                add("home", "/", "the home page")  # "home and pricing pages"
+            elif word not in _NOT_A_PAGE_NAME:
+                add("word", word, f'the "{word}" page')
+    return pages
+
+
+def _page_matches(page: dict, url) -> bool:
+    if not url:  # evidence that does not say which page it is about cannot back a page the claim names
+        return False
+    if page["type"] == "url":
+        return _norm_url(url) == page["key"]
+    if page["type"] == "path":
+        return _path_key(url) == page["key"]
+    path = urllib.parse.unquote(_path_key(url).split("?")[0].split("#")[0]).lower()
+    if page["type"] == "home":
+        return path == "/"
+    return page["key"] in path  # "the checkout page" is backed by a checked URL whose path contains "checkout"
+
+
+def evidence_matches_claim(kind: str, e: dict, claim_text: str):
+    """Pre-filter: could this evidence be about a page the claim names? Returns (matches, why_not).
+
+    A claim that names no page is about the pages that were checked, so every evidence entry passes. A claim that names
+    pages passes only evidence recorded for one of those exact pages (identity per _norm_url): text found on one page
+    says nothing about another, and evidence with no recorded URL says nothing about any named page. The per-part
+    judgment (which page, which device, which text) is done in judge_clause."""
+    pages = named_pages(claim_text)
+    if kind in ("text", "devices", "links") and pages and not any(_page_matches(p, e.get("url")) for p in pages):
+        return False, f"{e.get('id', '?')} {kind}: the claim names a different page than the one checked ({e.get('url') or 'page not recorded'})"
     return True, ""
+
+
+def text_parts(clause: str, checked: list) -> list:
+    """Every text a clause asserts: each quoted string, plus each --expect-text string it mentions outside quotes.
+    Returns [(as written, normalized)]. A text that is only part of a longer one in the same claim is not a separate part."""
+    items = []
+
+    def add(shown):
+        n = _norm(shown)
+        if n and n not in [x[1] for x in items]:
+            items.append((shown.strip(), n))
+    for m in _QUOTED_RE.finditer(clause):
+        add(next(g for g in m.groups() if g))
+    rest = _norm(_QUOTED_RE.sub(" ", _URL_RE.sub(" ", clause)))
+    for t in checked:
+        n = _norm(t)
+        if n and re.search(r"(?<!\w)" + re.escape(n) + r"(?!\w)", rest):
+            add(t)
+    return [x for x in items if not any(x[1] != y[1] and x[1] in y[1] for y in items)]
+
+
+def split_clauses(text: str) -> list:
+    """A ';' or a new line starts a new clause (not inside quotes or a URL). Each clause is judged on its own."""
+    spans = []
+    for m in _QUOTED_RE.finditer(text):
+        spans.append(m.span())
+    for m in _URL_RE.finditer(text):
+        spans.append((m.start(), m.start() + len(m.group(0).rstrip(".,;:!?"))))
+    out, start = [], 0
+    for i, ch in enumerate(text):
+        if ch in ";\n" and not any(a <= i < b for a, b in spans):
+            out.append(text[start:i])
+            start = i + 1
+    out.append(text[start:])
+    return [c.strip() for c in out if c.strip()]
 
 
 # ---------------------------------------------------------------- named devices
@@ -560,6 +673,9 @@ _GENERIC_DEVICE_WORDS = (
     (re.compile(r"\bmobile\b"), "mobile", lambda d: d.get("kind") in ("phone", "tablet")),
     (re.compile(r"\bdesktops?\b"), "desktop", lambda d: d.get("kind") == "desktop"),
 )
+# "all phones", "every device", "each of the tablets": EVERY profile of that class must have been checked.
+_ALL_DEVICES = re.compile(r"\b(?:all|every|each)\s+(?:(?:of\s+)?(?:the|our|my|your)\s+)?"
+                          r"((?:(?:supported|common|major|popular|main|mobile|real)\s+)*(?:devices?|smartphones?|phones?|tablets?|desktops?))\b")
 
 
 def _dev_text(d: dict) -> str:
@@ -569,15 +685,28 @@ def _dev_text(d: dict) -> str:
 def device_mentions(claim_text: str) -> list:
     """Devices or device classes a claim names: [(name, test(device_record) -> bool), ...]. A named profile (an iPhone 15
     Pro Max, a Pixel 7, an iPad landscape) matches only that profile; a class word (iPhone, phone, tablet, Android,
-    mobile, desktop) matches any profile of that class. URLs are ignored."""
+    mobile, desktop) matches any profile of that class; "all/every/each" + a class (all phones, every device) names every
+    profile of that class. URLs are ignored."""
     text = " " + _URL_RE.sub(" ", claim_text or "").lower() + " "
     found = []
+
+    def add_profile(pid, label):
+        if label not in [f[0] for f in found]:
+            found.append((label, (lambda d, pid=pid: d.get("id") == pid)))
     for pid, label, _kind in KNOWN_PROFILES:  # longest names first, and each is removed so "iPhone 15" does not eat "iPhone 15 Pro Max"
         words = [re.escape(w) for w in re.split(r"[\s-]+", label.lower())]
         rx = re.compile(r"(?<![a-z0-9])" + r"[\s-]+".join(words) + r"(?![a-z0-9])")
         if rx.search(text) or re.search(r"(?<![a-z0-9])" + re.escape(pid) + r"(?![a-z0-9])", text):
-            found.append((label, (lambda d, pid=pid: d.get("id") == pid)))
+            add_profile(pid, label)
             text = rx.sub(" ", text).replace(pid, " ")
+    for m in _ALL_DEVICES.finditer(text):
+        phrase = m.group(1)
+        kinds = (("phone", "tablet") if "mobile" in phrase and "device" in phrase else ("phone",) if "phone" in phrase
+                 else ("tablet",) if "tablet" in phrase else ("desktop",) if "desktop" in phrase else ("phone", "tablet", "desktop"))
+        for pid, label, kind in KNOWN_PROFILES:
+            if kind in kinds:
+                add_profile(pid, label)
+    text = _ALL_DEVICES.sub(" ", text)
     for rx, name, test in _GENERIC_DEVICE_WORDS:
         if rx.search(text):
             found.append((name, test))
@@ -612,58 +741,273 @@ def judge_named_devices(e: dict, mentions: list):
     return "passed", "", len(warned)
 
 
+# ---------------------------------------------------------------- the verdict: one result per part, then combine
+# See docs/verdict-rules.md. A part is one thing the claim names: a device, a page, a text, the links, a visual judgment, the
+# site as a whole, a test run. Each part gets "ok", "failed" or "missing", with the evidence ids that decided it.
+
+def _part(label, state, ids=(), why="", warn=0):
+    return {"part": label, "state": state, "evidence": list(ids), "why": why, "warn": warn}
+
+
+def _combine(label, results):
+    """Several evidence entries about the SAME part (same page, same device): any failure fails it; otherwise one pass is enough."""
+    failed = [r for r in results if r["state"] == "failed"]
+    ok = [r for r in results if r["state"] == "ok"]
+    if failed:
+        return _part(label, "failed", [i for r in failed for i in r["evidence"]], "; ".join(dict.fromkeys(r["why"] for r in failed)))
+    if ok:
+        return _part(label, "ok", [i for r in ok for i in r["evidence"]], "", max(r["warn"] for r in ok))
+    return _part(label, "missing", [], "; ".join(dict.fromkeys(r["why"] for r in results if r["why"])) or "no evidence")
+
+
+def _split_by_page(kind, evidence, clause, pages):
+    """[(page label, [evidence for that page], [urls of evidence for other pages])]. A named page gets exactly the evidence recorded
+    for it (evidence_matches_claim sets aside the rest). With no page named, every checked page is a part."""
+    items = [e for e in evidence if e["kind"] == kind]
+    if not pages:
+        groups = {}
+        for e in items:
+            groups.setdefault(_norm_url(e["url"]) if e.get("url") else None, []).append(e)
+        return [((g[0].get("url") or "page not recorded"), g, []) for g in groups.values()]
+    relevant = [e for e in items if evidence_matches_claim(kind, e, clause)[0]]
+    return [(p["label"], [e for e in relevant if _page_matches(p, e.get("url"))],
+             [e.get("url") or "page not recorded" for e in items if not _page_matches(p, e.get("url"))]) for p in pages]
+
+
+def _no_evidence(kind, label, other):
+    if other:
+        return f"{label}: no {kind} evidence for this page (the {kind} evidence is for a different page: {', '.join(dict.fromkeys(other))})"
+    return f"{label}: no {kind} evidence for this page"
+
+
+def _device_parts(evidence, clause, pages, mentions):
+    out = []
+    groups = _split_by_page("devices", evidence, clause, pages)
+    if not groups:
+        return [_part("devices", "missing", why="no devices evidence")]
+    show_page = bool(pages) or len(groups) > 1
+    for page, evs, other in groups:
+        pre = f"{page}: " if show_page else ""
+        cells = [(f"{name} on {page}" if show_page else name, (name, test)) for name, test in mentions] or [(page if show_page else "the checked page", None)]
+        for label, m in cells:
+            if not evs:
+                out.append(_part(label, "missing", why=_no_evidence("devices", page, other)))
+                continue
+            rs = []
+            for e in evs:
+                if m is None:
+                    if e["status"] in ("failed", "timeout"):
+                        rs.append(_part(label, "failed", [e["id"]], f"{pre}{e['id']} devices: {e['reason']}"))
+                    elif e["status"] == "empty":
+                        rs.append(_part(label, "missing", why=f"{pre}{e['id']} devices: {e['reason']}"))
+                    else:
+                        rs.append(_part(label, "ok", [e["id"]], warn=e.get("warn_count") or 0))
+                    continue
+                state, why, n_warn = judge_named_devices(e, [m])
+                rs.append(_part(label, {"passed": "ok"}.get(state, state), [e["id"]] if state != "missing" else [],
+                                f"{pre}{e['id']} devices: {why}" if why else "", n_warn))
+            out.append(_combine(label, rs))
+    return out
+
+
+def _text_rows(e: dict, s: str):
+    """What evidence entry e says about the text s (normalized): a list of {id, label, kind, found}, or None when it did not check s.
+    An entry that is exactly s decides; otherwise an entry that CONTAINS s does (finding the longer text finds s, a shorter text never covers s)."""
+    res = e.get("text_results")
+    if isinstance(res, list):
+        pool = [r for r in res if _norm(r.get("text")) == s] or [r for r in res if s in _norm(r.get("text"))]
+        if not pool:
+            return None
+        return [x for r in pool for x in (r.get("devices") or [{"id": None, "found": bool(r.get("ok"))}])]
+    texts = [_norm(t) for t in e.get("texts", [])]  # evidence without per-device detail: only its overall status is known
+    if not [t for t in texts if t == s] + [t for t in texts if s in t]:
+        return None
+    return [{"id": None, "found": e.get("status") == "passed"}]
+
+
+def _text_parts_judged(evidence, clause, pages, mentions, tparts):
+    out = []
+    items = [e for e in evidence if e["kind"] == "text"]
+    if not items:
+        if tparts:
+            return [_part(f'"{shown}"', "missing", why=f'"{shown}" was not checked: no text evidence (run with --expect-text "{shown}")') for shown, _ in tparts]
+        return [_part("text", "missing", why="no text evidence")]
+    if not tparts:
+        shown = ", ".join(repr(t) for e in items for t in e.get("texts", []))
+        return [_part("text", "missing", why=f"{items[0]['id']} text: the claim does not contain any checked text ({shown})")]
+    for shown, s in tparts:
+        label_base = f'"{shown}"'
+        if pages:
+            groups = _split_by_page("text", evidence, clause, pages)
+        else:
+            groups = {}
+            for e in items:
+                if _text_rows(e, s) is not None:
+                    groups.setdefault(_norm_url(e["url"]) if e.get("url") else None, []).append(e)
+            groups = [((g[0].get("url") or "page not recorded"), g, []) for g in groups.values()]
+            if not groups:
+                out.append(_part(label_base, "missing", why=f'{label_base} was not checked on any page'))
+                continue
+        show_page = bool(pages) or len(groups) > 1
+        for page, evs, other in groups:
+            cells = [(m[0], m) for m in mentions] or [(None, None)]
+            for dname, m in cells:
+                label = label_base + (f" on {dname}" if dname else "") + (f" at {page}" if show_page else "")
+                rs = []
+                for e in evs:
+                    rows = _text_rows(e, s)
+                    if rows is None:
+                        continue
+                    if m is None:
+                        bad = [x.get("label") or "the page" for x in rows if not x.get("found")]
+                        rs.append(_part(label, "failed", [e["id"]], f"{e['id']} text: {label_base} is missing on {', '.join(bad)}") if bad
+                                  else _part(label, "ok", [e["id"]]))
+                    else:
+                        hits = [x for x in rows if x.get("id") is not None and m[1](x)]
+                        bad = [x.get("label") for x in hits if not x.get("found")]
+                        if bad:
+                            rs.append(_part(label, "failed", [e["id"]], f"{e['id']} text: {label_base} is missing on {', '.join(bad)}"))
+                        elif hits:
+                            rs.append(_part(label, "ok", [e["id"]]))
+                        else:
+                            rs.append(_part(label, "missing", why=f"{e['id']} text: {label_base} was not checked on {dname}"))
+                if not rs:
+                    out.append(_part(label, "missing", why=_no_evidence("text", f"{label_base} at {page}", other) if other and not evs
+                                     else f"{label_base} was not checked at {page}"))
+                else:
+                    out.append(_combine(label, rs))
+    return out
+
+
+def _link_parts(evidence, clause, pages, mentions, with_devices):
+    out = []
+    groups = _split_by_page("links", evidence, clause, pages)
+    if not groups:
+        return [_part("links", "missing", why="no links evidence")]
+    show_page = bool(pages) or len(groups) > 1
+    for page, evs, other in groups:
+        label = f"links on {page}" if show_page else "links"
+        if not evs:
+            out.append(_part(label, "missing", why=_no_evidence("links", page, other)))
+            continue
+        rs = []
+        for e in evs:
+            trunc = e.get("truncated")
+            if e["status"] in ("failed", "timeout"):
+                rs.append(_part(label, "failed", [e["id"]], f"{e['id']} links: {e['reason']}"))
+            elif e["status"] == "empty":
+                rs.append(_part(label, "missing", why=f"{e['id']} links: {e['reason']}"))
+            elif not isinstance(trunc, int):
+                rs.append(_part(label, "missing", why=f"{e['id']} links: the crawl does not say whether it reached every link on the page"))
+            elif trunc > 0:
+                rs.append(_part(label, "missing", why=f"{e['id']} links: the crawl stopped at its limit and {trunc} same-site link(s) were not checked (raise --max-links)"))
+            else:
+                rs.append(_part(label, "ok", [e["id"]]))
+        out.append(_combine(label, rs))
+    if mentions and not with_devices:
+        out.append(_part("links per device", "missing", why=f"link checks run once for the page, not on {', '.join(n for n, _ in mentions)}"))
+    return out
+
+
+def _site_scope_part(evidence):
+    why = ("the claim covers a whole site (all/every page), which cannot be proven: page checks cover only the pages that were opened and "
+           "the link crawl is one level deep, so neither can list every page. Name the pages (their URLs) instead")
+    checked = {_norm_url(e["url"]) for e in evidence if e["kind"] == "devices" and e.get("url")}
+    crawled = []
+    for e in evidence:
+        for u in (e.get("crawl_urls") or []) if e["kind"] == "links" else []:
+            if _norm_url(u) not in checked and u not in crawled:
+                crawled.append(u)
+    if crawled:
+        why += f". The link crawl found {len(crawled)} page(s) with no page check: {', '.join(crawled[:8])}{' ...' if len(crawled) > 8 else ''}"
+    cut = sum(e.get("truncated") or 0 for e in evidence if e["kind"] == "links")
+    if cut:
+        why += f". The crawl also stopped at its limit with {cut} link(s) unchecked"
+    return _part("every page of the site", "missing", why=why)
+
+
+def judge_clause(clause: str, tags: list, evidence: list, saw=None) -> dict:
+    """Judge one clause: work out every part it names, then give each part its own verdict. Returns
+    {need, why, parts, unscoped}."""
+    present = [k for k in KINDS if any(e["kind"] == k for e in evidence)]
+    need, why = required_kinds(tags, clause, present)
+    need = list(need)
+    mentions, pages = device_mentions(_QUOTED_RE.sub(" ", clause)), named_pages(clause)
+    if not tags and not need and (mentions or pages):
+        need, why = ["devices"], "implied by the device or page the claim names"
+    if not need:
+        return {"need": [], "why": why, "parts": [], "unscoped": True}
+    ui = [k for k in ("devices", "text", "links") if k in need]
+    tparts = text_parts(clause, [t for e in evidence if e["kind"] == "text" for t in e.get("texts", [])]) if ui and ui != ["links"] else []
+    if tparts and "devices" in need and "text" not in need:
+        need.append("text")  # a quoted string in a page claim is an assertion that the text is on the page
+        ui.append("text")
+    parts = []
+    if "tests" in need:
+        tests = [e for e in evidence if e["kind"] == "tests"]
+        if not tests:
+            parts.append(_part("tests", "missing", why="no tests evidence"))
+        for e in tests:
+            label = f"tests {e['id']}"
+            if e["status"] in ("failed", "timeout"):
+                parts.append(_part(label, "failed", [e["id"]], f"{e['id']} tests: {e['reason']}"))
+            elif e["status"] == "empty":
+                parts.append(_part(label, "missing", why=f"{e['id']} tests: {e['reason']}"))
+            else:
+                parts.append(_part(label, "ok", [e["id"]]))
+    if "devices" in need:
+        parts += _device_parts(evidence, clause, pages, mentions)
+    if "text" in need:
+        parts += _text_parts_judged(evidence, clause, pages, mentions, tparts)
+    if "links" in need:
+        parts += _link_parts(evidence, clause, pages, mentions, "devices" in need or "text" in need)
+    if ui:
+        wording = _bare(clause)
+        if VISUAL_WORDS.search(wording):
+            if any((s or "").strip() for s in (saw or [])):
+                parts.append(_part("visual judgment", "ok", why="a look at the screenshots was recorded (--saw)"))
+            else:
+                parts.append(_part("visual judgment", "missing", why="a claim about how the page looks needs someone to look at the screenshots "
+                                   "and record what they saw (--saw); measured layout numbers alone cannot prove it"))
+        if SITE_SCOPE.search(wording):
+            parts.append(_site_scope_part(evidence))
+        if tparts and "text" in need and _NEGATION.search(wording):
+            parts.append(_part("text is absent", "missing", why="the claim says a text is NOT on the page (or is gone), but --expect-text only "
+                               "checks that a text IS there; a text check cannot prove absence. Say what is on the page instead"))
+    return {"need": need, "why": why, "parts": parts, "unscoped": False}
+
+
 def judge_claim(raw: str, evidence: list, saw=None) -> dict:
     tags, text = parse_claim(raw)
-    present = [k for k in KINDS if any(e["kind"] == k for e in evidence)]
-    need, why = required_kinds(tags, text, present)
-    res = {"claim": text, "needs": need, "why_needs": why, "evidence": [], "verdict": NOT_VERIFIED, "reason": ""}
-    if not need:
-        res["reason"] = why
-        return res
-    notes = []
-    failed, unproven = [], []
-    mentions = device_mentions(text)
-    if "devices" in need and VISUAL_WORDS.search(_URL_RE.sub(" ", text)) and not saw:
-        unproven.append("a claim about how the page looks needs someone to look at the screenshots and record what they saw "
-                        "(--saw); measured layout numbers alone cannot prove it")
-    for k in need:
-        items = [e for e in evidence if e["kind"] == k]
-        if not items:
-            unproven.append(f"no {k} evidence")
-            continue
-        matched, mismatched = [], []
-        for e in items:
-            ok, why_not = evidence_matches_claim(k, e, text)
-            (matched.append(e) if ok else mismatched.append(why_not))
-        if not matched:  # evidence about something else cannot vouch for this claim
-            unproven.extend(mismatched)
-        for e in matched:
-            if k == "devices" and mentions:  # a claim that names a device is judged on that device only
-                state, why_dev, n_warn = judge_named_devices(e, mentions)
-                if state == "missing":
-                    unproven.append(f"{e['id']} devices: {why_dev}")
-                    continue
-                res["evidence"].append(e["id"])
-                if state == "failed":
-                    failed.append(f"{e['id']} devices: {why_dev}")
-                elif n_warn:
-                    notes.append(f"{e['id']} has {n_warn} device warning(s)")
-                continue
-            res["evidence"].append(e["id"])
-            if e["status"] in ("failed", "timeout"):
-                failed.append(f"{e['id']} {k}: {e['reason']}")
-            elif e["status"] == "empty":
-                unproven.append(f"{e['id']} {k}: {e['reason']}")
-            elif e.get("warn_count"):
-                notes.append(f"{e['id']} has {e['warn_count']} device warning(s)")
+    clauses = split_clauses(text) or [text]
+    res = {"claim": text, "needs": [], "why_needs": "", "evidence": [], "verdict": NOT_VERIFIED, "reason": "", "parts": []}
+    whys = []
+    for i, clause in enumerate(clauses, 1):
+        r = judge_clause(clause, tags, evidence, saw)
+        if r["unscoped"]:
+            res["needs"], res["why_needs"] = [], r["why"]
+            res["reason"] = r["why"] + (f" (clause {i}: {clause!r})" if len(clauses) > 1 else "")
+            res["parts"] = []
+            return res
+        res["needs"] += [k for k in r["need"] if k not in res["needs"]]
+        if r["why"] not in whys:
+            whys.append(r["why"])
+        for p in r["parts"]:
+            res["parts"].append(dict(p, part=(f"[{i}] " if len(clauses) > 1 else "") + p["part"]))
+    res["why_needs"] = "; ".join(whys)
+    parts = res["parts"]
+    failed = [p["why"] or f"{p['part']} failed" for p in parts if p["state"] == "failed"]
+    missing = [p["why"] or f"{p['part']}: no evidence" for p in parts if p["state"] == "missing"]
+    res["evidence"] = list(dict.fromkeys(i for p in parts if p["state"] in ("ok", "failed") for i in p["evidence"]))
+    notes = [f"{i} has {p['warn']} device warning(s)" for p in parts if p["state"] == "ok" and p["warn"] for i in p["evidence"][:1]]
     if failed:
-        res["verdict"], res["reason"] = FAILED, "; ".join(failed)
-    elif unproven:
-        res["verdict"], res["reason"] = NOT_VERIFIED, "; ".join(unproven)
+        res["verdict"], res["reason"] = FAILED, "; ".join(dict.fromkeys(failed))
+    elif missing:
+        res["verdict"], res["reason"] = NOT_VERIFIED, "; ".join(dict.fromkeys(missing))
     elif not res["evidence"]:
         res["verdict"], res["reason"] = NOT_VERIFIED, "no evidence"
     else:
-        res["verdict"], res["reason"] = VERIFIED, "; ".join(notes) or "all required evidence passed"
+        res["verdict"], res["reason"] = VERIFIED, "; ".join(dict.fromkeys(notes)) or "all required evidence passed"
     return res
 
 
@@ -744,6 +1088,9 @@ def render_markdown(report: dict, out_dir: str) -> str:
             a(f"- Needs: {', '.join(c['needs'])} ({c['why_needs']})" if c["needs"] else f"- Needs: not stated ({c['why_needs']})")
             a(f"- Evidence: {', '.join(c['evidence']) or 'none'}")
             a(f"- Why: {c['reason']}")
+            for p in c.get("parts", []):
+                a(f"  - {p['state'].upper()}: {p['part']}" + (f" ({', '.join(p['evidence'])})" if p["evidence"] else "")
+                  + (f": {p['why']}" if p["state"] != "ok" and p["why"] else ""))
             a("")
     else:
         a("No claims were passed (--claim), so nothing is VERIFIED. The evidence below is unclaimed: say what it proves.")
@@ -864,6 +1211,7 @@ def build_parser():
     p.add_argument("--max-age", type=int, default=DEFAULT_MAX_AGE_MIN, metavar="MIN", help=f"oldest accepted --results, in minutes (default {DEFAULT_MAX_AGE_MIN})")
     p.add_argument("--devices", default=None, help="device list passed to device_check (default all)")
     p.add_argument("--links", action="store_true", help="also check same-origin links on each --url")
+    p.add_argument("--max-links", type=int, default=None, metavar="N", help="link check cap (default 25). A claim about the links of a page is only VERIFIED when the crawl reached all of them")
     p.add_argument("--saw", action="append", default=[], metavar="TEXT", help="what you saw in the screenshots (repeatable)")
     p.add_argument("--not-verified", action="append", default=[], metavar="TEXT", help="something you did not check (repeatable)")
     p.add_argument("--out", default="PROOF.md", help="report path (default ./PROOF.md)")
@@ -905,7 +1253,8 @@ def main(argv=None) -> int:
     for i, spec in enumerate(args.urls or [], 1):
         print(f"device check: {spec['url']}", file=sys.stderr)
         ev, err = run_device_check(spec, os.path.join(work_dir, f"device-check-{i}"), args.device_script, args.node,
-                                   devices=args.devices, links=args.links, cwd=code_dir, git=git)
+                                   devices=args.devices, links=args.links, cwd=code_dir, git=git,
+                                   extra=(["--max-links", str(args.max_links)] if args.max_links is not None else None))
         evidence += ev
         if err:
             errors.append(f"{spec['url']}: {err}")

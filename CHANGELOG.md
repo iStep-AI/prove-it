@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.12 (2026-12-28)
+- Security: one rule instead of one more patch. Three scans in a row each found the next hole in the same logic (a device, then a URL or text, then a claim with several parts). A claim is now split into ALL the parts it names and each part needs its own evidence of the right kind. Rule and 30+ adversarial cases: `docs/verdict-rules.md`.
+- Parts: every device or device class (plural and "all phones" / "every device" wording expands to every profile of the class), every URL or path (also "the checkout page", "the home page"), every quoted string and `--expect-text` string, the links of a page, a visual judgment (`--saw`, must not be blank), and the whole site ("all pages", "site-wide": never VERIFIED, the report lists crawled pages with no check).
+- Verdict: any failing part is FAILED; else any part with no evidence is NOT VERIFIED and the reason lists the missing parts; else VERIFIED. Evidence for a page, device or text the claim does not name never helps (and does not fail that claim). In one clause devices x pages is a cross product; `;` or a new line starts a new clause, so "/a on iPhone; /b on iPad" needs two checks. Evidence with no recorded URL cannot back a named page. A claim that a text is gone or absent is NOT VERIFIED (the text check proves presence only).
+- Text: a quoted string is covered only by a checked text that is the same or longer; a text is judged on the page and (when the claim names devices) on the device it names. Quoted text in a page claim is itself a part. A device word inside quotes is not a device.
+- Links: `device_check` reports `truncated` (links not checked because of `--max-links`) and `external`. A links claim is NOT VERIFIED when the crawl was cut off or does not say. New `proof.py --max-links N`.
+- URLs: a full stop, comma or `;` after a URL is not part of it; `iOS/Android`, `and/or` and `src/app.py` are not paths; apostrophes are not quotes.
+- PROOF.md lists every part of every claim with its state and evidence ids; `--json` has them under `claims[].parts`.
+- Tests: 138 -> 175. Changed existing tests: none (the new rule passes all 138). Added `tests/test_verdict_parts.py` (one test per case in the table) and a browser test for the crawl cap.
+
 ## 0.1.11 (2026-12-28)
 - Security: fixes from the ClawHub scan of 0.1.10 (changed code could still pass a freshness check; distinct page URLs were treated as one).
 - Page identity: only the scheme and host ignore case. The path and query keep their case (`/About` is not `/about`), a trailing slash is dropped only when the path is exactly `/`, and `#/route` or `#!route` fragments count as different pages while plain `#anchor`s do not. Same rule in proof.py and device_check (link list).

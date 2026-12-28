@@ -75,7 +75,7 @@ async function main() {
       for (const p of d.problems) console.log(`       x ${p}`);
       for (const w of d.warnings) console.log(`       ! ${w}`);
     }
-    if (results.links) console.log(`links: ${results.links.checked} checked, ${results.links.broken.length} broken${results.links.broken.length ? ' -> ' + results.links.broken.slice(0, 5).map((b) => `${b.status || b.error} ${b.url}`).join('; ') : ''}`);
+    if (results.links) console.log(`links: ${results.links.checked} checked${results.links.truncated ? `, ${results.links.truncated} NOT checked (over --max-links)` : ''}, ${results.links.broken.length} broken${results.links.broken.length ? ' -> ' + results.links.broken.slice(0, 5).map((b) => `${b.status || b.error} ${b.url}`).join('; ') : ''}`);
     console.log(`summary: ${results.summary.pass} pass, ${results.summary.warn} warn, ${results.summary.fail} fail`);
     console.log(`results: ${path.join(opts.out, 'results.json')}${results.contactSheet ? '\ncontact sheet: ' + path.join(opts.out, results.contactSheet) : ''}`);
   }

@@ -14,6 +14,7 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS = os.path.join(HERE, "..", "skills", "prove-it", "scripts")
 DEVICE_CHECK = os.path.join(SCRIPTS, "device_check.cjs")
+PROOF = os.path.join(SCRIPTS, "proof.py")
 NODE = shutil.which("node")
 
 PAGE = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -47,7 +48,7 @@ class CliWithoutBrowser(unittest.TestCase):
         r = self.run_cli("--help")
         self.assertEqual(r.returncode, 0)
         self.assertIn("--expect-text", r.stdout)
-        self.assertEqual(self.run_cli("--version").stdout.strip(), "0.1.11")
+        self.assertEqual(self.run_cli("--version").stdout.strip(), "0.1.12")
 
     def js(self, body, env=None):
         code = "const d=require(%s);%s" % (json.dumps(DEVICE_CHECK), body)
@@ -322,6 +323,55 @@ class RedirectHeaderIntegration(unittest.TestCase):
             main.shutdown()
             other.shutdown()
             shutil.rmtree(out, ignore_errors=True)
+
+
+@unittest.skipUnless(playwright_ready(), "Playwright + Chromium not available")
+class CrawlCompletenessIntegration(unittest.TestCase):
+    """0.1.12: a crawl that stopped at --max-links reports it, and a claim about the page's links is then NOT VERIFIED."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="prove-it-crawl-")
+        site = os.path.join(cls.tmp, "site")
+        os.makedirs(site)
+        links = "".join(f'<a href="/p{i}.html">p{i}</a> ' for i in range(1, 4)) + '<a href="http://other.invalid/x">elsewhere</a>'
+        with open(os.path.join(site, "many.html"), "w") as f:
+            f.write(PAGE % links)
+        for name in ("ok", "p1", "p2", "p3"):  # PAGE itself links to /ok.html
+            with open(os.path.join(site, f"{name}.html"), "w") as f:
+                f.write("<title>p</title>p")
+        handler = functools.partial(QuietHandler, directory=site)
+        cls.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        cls.port = cls.server.server_address[1]
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def run_proof(self, name, *extra):
+        url = f"http://127.0.0.1:{self.port}/many.html"
+        out = os.path.join(self.tmp, name)
+        os.makedirs(out)
+        r = subprocess.run([sys.executable, "-B", PROOF, "--url", url, "--devices", "desktop", "--links",
+                            "--claim", f"[links] no broken links on {url}", "--out", os.path.join(out, "PROOF.md"), "--json", os.path.join(out, "r.json"), *extra],
+                           capture_output=True, text=True, timeout=240, cwd=out)
+        with open(os.path.join(out, "r.json")) as f:
+            return r, json.load(f)
+
+    def test_complete_crawl_verifies_and_a_cut_off_crawl_does_not(self):
+        r, rep = self.run_proof("full", "--max-links", "10")
+        links = [e for e in rep["evidence"] if e["kind"] == "links"][0]
+        self.assertEqual((links["truncated"], links["external"]), (0, 1), r.stdout + r.stderr)
+        self.assertEqual(rep["claims"][0]["verdict"], "VERIFIED", r.stdout + r.stderr)
+        r, rep = self.run_proof("cut", "--max-links", "1")
+        links = [e for e in rep["evidence"] if e["kind"] == "links"][0]
+        self.assertEqual(links["truncated"], 3)
+        self.assertEqual(rep["claims"][0]["verdict"], "NOT VERIFIED")
+        self.assertIn("3 same-site link(s) were not checked", rep["claims"][0]["reason"])
+        self.assertEqual(r.returncode, 3)
 
 
 @unittest.skipUnless(playwright_ready(), "Playwright + Chromium not available")
