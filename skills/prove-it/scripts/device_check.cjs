@@ -25,9 +25,9 @@ async function main() {
   if (opts.help) { console.log(HELP.replace('${IDS}', DEVICE_IDS.join(', '))); return 0; }
   if (opts.version) { console.log(VERSION); return 0; }
   if (opts.sheetFrom) {
-    let pwl; try { pwl = loadPlaywright(); } catch (e) { console.error(e.message); return 2; }
     let res; try { res = JSON.parse(fs.readFileSync(opts.sheetFrom, 'utf8')); } catch (e) { console.error(`error: cannot read ${opts.sheetFrom}: ${e.message}`); return 2; }
     if (!res || res.tool !== 'prove-it/device_check' || !Array.isArray(res.devices)) { console.error(`error: ${opts.sheetFrom} is not a results.json written by device_check`); return 2; }
+    let pwl; try { pwl = loadPlaywright(); } catch (e) { console.error(e.message); return 2; }
     const b = await pwl.chromium.launch();
     try { res.contactSheet = await contactSheet(pwl, b, res, path.dirname(path.resolve(opts.sheetFrom))); } finally { await b.close(); }
     fs.writeFileSync(opts.sheetFrom, JSON.stringify(res, null, 2));
@@ -38,9 +38,6 @@ async function main() {
   try { opts.headers = { ...envHeaders(), ...opts.headers }; } catch (e) { console.error('error: ' + e.message); return 2; }
   try { const u = new URL(opts.url); if (!/^https?:$/.test(u.protocol)) throw new Error('x'); } catch (e) { console.error(`error: "${opts.url}" is not an http(s) URL`); return 2; }
 
-  let pw;
-  try { pw = loadPlaywright(); } catch (e) { console.error(e.message); return 2; }
-  fs.mkdirSync(opts.out, { recursive: true });
   // --out is a folder this tool fills: never replace a results.json that some other program wrote.
   const prior = path.join(opts.out, 'results.json');
   if (fs.existsSync(prior)) {
@@ -48,6 +45,9 @@ async function main() {
     if (!mine) { console.error(`error: ${prior} exists and was not written by device_check; choose another --out folder`); return 2; }
   }
 
+  let pw;
+  try { pw = loadPlaywright(); } catch (e) { console.error(e.message); return 2; }
+  fs.mkdirSync(opts.out, { recursive: true });
   let browser;
   try { browser = await pw.chromium.launch(); } catch (e) {
     console.error('Could not start Chromium: ' + String(e.message).split('\n')[0] + '\n  Run: npx playwright@1.62.1 install chromium');

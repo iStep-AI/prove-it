@@ -439,9 +439,6 @@ class SheetFromIsUntrusted(unittest.TestCase):
         self.assertIn("error", self.sheet({"url": "u"}, {}))
 
     def test_sheet_from_refuses_a_results_file_this_tool_did_not_write(self):
-        code = ("const p=require(process.env.PLAYWRIGHT_PATH||'playwright');p.chromium.launch().then(b=>b.close().then(()=>process.exit(0))).catch(()=>process.exit(1))")
-        if subprocess.run([NODE, "-e", code], capture_output=True, timeout=60).returncode != 0:
-            self.skipTest("Playwright + Chromium not available")
         with tempfile.TemporaryDirectory() as d:
             rp = os.path.join(d, "results.json")
             with open(rp, "w") as f:
