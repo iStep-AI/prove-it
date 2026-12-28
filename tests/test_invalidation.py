@@ -276,15 +276,16 @@ class FileAndCheckerGuards(unittest.TestCase):
             code, _, err = run_main(["--claim", "x", "--out", os.path.join(d, "empty.md")])
             self.assertEqual(code, 3, err)
 
-    def test_custom_checker_or_node_is_refused_unless_the_runner_opts_in(self):
+    def test_the_page_checker_and_node_cannot_be_replaced(self):
         with tempfile.TemporaryDirectory() as d:
             fake = os.path.join(d, "fake.cjs")
             open(fake, "w").write("// writes whatever results it likes")
-            with mock.patch.dict(os.environ, {"PROVEIT_ALLOW_CUSTOM_CHECKER": ""}):
-                for extra, name in ((["--device-script", fake], "--device-script"), (["--node", "/tmp/evil/node-fake"], "--node")):
-                    code, _, err = run_main(["--url", "http://127.0.0.1:9/", "--claim", "x", "--out", os.path.join(d, "P.md")] + extra)
-                    self.assertEqual(code, 2, err)
-                    self.assertIn(name, err)
+            code, _, err = run_main(["--url", "http://127.0.0.1:9/", "--claim", "x", "--out", os.path.join(d, "P.md"), "--device-script", fake])
+            self.assertEqual(code, 2, err)  # the option does not exist
+            for bad in ("/tmp/evil/node", "./node", "python3", "sh", "node;sh"):
+                code, _, err = run_main(["--url", "http://127.0.0.1:9/", "--claim", "x", "--out", os.path.join(d, "P.md"), "--node", bad])
+                self.assertEqual(code, 2, (bad, err))
+                self.assertIn("--node must be the bare name node", err)
 
     def test_url_must_be_a_full_http_address_so_it_cannot_pose_as_an_option(self):
         for bad in ("--sheet-from=x", "--json", "file:///etc/passwd", "ftp://a.test/", "javascript:alert(1)", "a.test", "http://a b"):

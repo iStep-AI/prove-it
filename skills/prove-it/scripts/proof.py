@@ -1322,8 +1322,7 @@ def build_parser():
     p.add_argument("--out", default="PROOF.md", help="report path (default ./PROOF.md)")
     p.add_argument("--dir", default=None, help="folder for screenshots and results (default: proof/ next to the report)")
     p.add_argument("--json", default=None, metavar="FILE", help="also write the machine-readable report here")
-    p.add_argument("--device-script", default=DEFAULT_DEVICE_SCRIPT, help=argparse.SUPPRESS)
-    p.add_argument("--node", default="node", help="node binary (default: node)")
+    p.add_argument("--node", default="node", help="node binary name on PATH (default: node)")
     p.add_argument("--version", action="version", version=VERSION)
     return p
 
@@ -1352,17 +1351,10 @@ def refuse_foreign_overwrite(path: str, kind: str):
         raise ProofError(f"refusing to overwrite {path}: it exists and is not a prove-it {kind}. Choose another --{'out' if kind == 'report' else 'json'} path")
 
 
-def checker_overrides(args) -> list:
-    """The page checker and node binary are fixed. A different script could write any results it likes, so --device-script and --node
-    are refused unless PROVEIT_ALLOW_CUSTOM_CHECKER=1 is set by whoever runs this (the tests do)."""
-    if os.environ.get("PROVEIT_ALLOW_CUSTOM_CHECKER") == "1":
-        return []
-    bad = []
-    if os.path.abspath(args.device_script) != DEFAULT_DEVICE_SCRIPT:
-        bad.append("--device-script")
-    if os.path.basename(args.node).lower() not in ("node", "node.exe", "nodejs"):
-        bad.append("--node")
-    return bad
+def node_name_ok(name: str) -> bool:
+    """The page checker is the packaged script, run by `node` found on PATH. A path to some other program named node, or another
+    interpreter, could write any results it likes, so only the bare names node, nodejs and node.exe are accepted."""
+    return name in ("node", "nodejs", "node.exe")
 
 
 def main(argv=None) -> int:
@@ -1378,9 +1370,8 @@ def main(argv=None) -> int:
     try:  # refuse shell syntax and unsafe paths before running anything
         for cmd in args.test:
             split_command(cmd, args.shell)
-        bad = checker_overrides(args)
-        if bad:
-            raise ProofError(f"{' and '.join(bad)} would let something other than prove-it's own page checker produce the evidence, so it is refused")
+        if not node_name_ok(args.node):
+            raise ProofError("--node must be the bare name node (found on PATH): a path or another program could write any page results it likes")
         refuse_foreign_overwrite(out_path, "report")
         if args.json:
             refuse_foreign_overwrite(os.path.abspath(args.json), "json")
@@ -1397,7 +1388,7 @@ def main(argv=None) -> int:
 
     for i, spec in enumerate(args.urls or [], 1):
         print(f"device check: {spec['url']}", file=sys.stderr)
-        ev, err = run_device_check(spec, os.path.join(work_dir, f"device-check-{i}"), args.device_script, args.node,
+        ev, err = run_device_check(spec, os.path.join(work_dir, f"device-check-{i}"), DEFAULT_DEVICE_SCRIPT, args.node,
                                    devices=args.devices, links=args.links, cwd=code_dir, git=git,
                                    extra=(["--max-links", str(args.max_links)] if args.max_links is not None else None))
         evidence += ev
