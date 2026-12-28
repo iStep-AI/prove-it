@@ -616,10 +616,12 @@ class CliTests(unittest.TestCase):
             ok = f'"{sys.executable}" -c "print(\'Ran 2 tests\')"'
             with mock.patch.object(proof, "git_state", return_value=("a" * 40, False)):
                 code, stdout, _ = self.run_main(["--test", ok, "--results", rp, "--target-url", "https://example.test/", "--claim", "the mobile layout works and the tests pass", "--saw", "hero fine", "--out", out])
-            self.assertEqual(code, 0, stdout)
+            # 0.1.14: evidence from a saved file never verifies a page claim on its own (the tests half is live and fine)
+            self.assertEqual(code, 3, stdout)
             md = read(out)
-            self.assertIn("VERIFIED: the mobile layout works and the tests pass", md)
-            self.assertIn("[T1, D1]", stdout)
+            self.assertIn("NOT VERIFIED: the mobile layout works and the tests pass", md)
+            self.assertIn("SAVED: ", md)
+            self.assertIn("seen in saved results (not re-checked in this run)", md)
 
     def test_unscoped_claim_exit_3_even_with_passing_evidence(self):
         with tempfile.TemporaryDirectory() as d:
@@ -771,9 +773,9 @@ class StaleResultsTests(unittest.TestCase):
         self.refused(r, "no longer in the code", head=self.HEAD, dirty=False)
 
     def test_unknown_git_state_fails_closed(self):
-        self.refused(self.fr(results()), "git state of the code is unknown", head=None)
-        self.refused(self.fr(results(), sha=None), "git state of the code is unknown", head=None)
-        self.refused(self.fr(results()), "git state of the code is unknown", head="")
+        self.refused(self.fr(results()), "not a git checkout", head=None)
+        self.refused(self.fr(results(), sha=None), "not a git checkout", head=None)
+        self.refused(self.fr(results()), "not a git checkout", head="")
 
     def test_unknown_git_state_reasons_from_a_real_checkout_state(self):
         with tempfile.TemporaryDirectory() as top, mock.patch.dict(os.environ, {"GIT_CEILING_DIRECTORIES": top}):
@@ -845,7 +847,7 @@ class StaleResultsTests(unittest.TestCase):
                 code = proof.main(["--results", rp, "--target-url", self.URL, "--claim", "[devices] the page fits on a phone", "--out", os.path.join(d, "P.md")])
             self.assertEqual(code, 3)
             md = read(os.path.join(d, "P.md"))
-            self.assertIn("git state of the code is unknown", md)
+            self.assertIn("not a git checkout", md)
             self.assertNotIn("### VERIFIED", md)
 
     def test_cli_code_that_changes_during_the_run_is_not_verified(self):

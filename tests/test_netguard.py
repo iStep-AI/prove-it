@@ -283,13 +283,19 @@ class PublicPageCannotProbeInternalAddresses(unittest.TestCase):
 
     def run_check(self, page_url, out):
         code = f"""
+          const dns=require('dns');  // the guard fetches from node: make node (not only Chromium) map public.test to this machine
+          const lk=dns.lookup;
+          dns.lookup=(h,o,cb)=>{{if(typeof o==='function'){{cb=o;o={{}};}} if(h==='public.test')return o&&o.all?cb(null,[{{address:'127.0.0.1',family:4}}]):cb(null,'127.0.0.1',4); return lk(h,o,cb);}};
+          const plk=dns.promises.lookup;
+          dns.promises.lookup=async(h,o)=>h==='public.test'?(o&&o.all?[{{address:'127.0.0.1',family:4}}]:{{address:'127.0.0.1',family:4}}):plk(h,o);
           const pw=require(process.env.PLAYWRIGHT_PATH||'playwright');
           const {{checkDevice}}=require({json.dumps(os.path.join(SCRIPTS, "lib", "check.cjs"))});
           (async()=>{{
             const b=await pw.chromium.launch({{args:['--host-resolver-rules=MAP public.test 127.0.0.1']}});
-            const r=await checkDevice(pw,b,'desktop',{json.dumps(page_url)},{{headers:{{}},expect:[],scroll:false,wait:300,timeout:30000,out:{json.dumps(out)},strict:false}});
+            const resolve=async(h)=>{{if(h==='public.test')return ['93.184.216.34'];const e=new Error('nx');e.code='ENOTFOUND';throw e;}};  // what the guard is told DNS says
+            const r=await checkDevice(pw,b,'desktop',{json.dumps(page_url)},{{headers:{{}},expect:[],scroll:false,wait:300,timeout:30000,out:{json.dumps(out)},strict:false,_resolve:resolve}});
             await b.close();
-            console.log(JSON.stringify({{third:r.thirdPartyIssues,failed:r.failedRequests,status:r.status}}));
+            console.log(JSON.stringify({{third:r.thirdPartyIssues,failed:r.failedRequests,status:r.status,navError:r.navError,refused:r.refusedRequests}}));
           }})().catch(e=>{{console.error(e);process.exit(1)}})"""
         r = subprocess.run([NODE, "-e", code], capture_output=True, text=True, timeout=120)
         self.assertEqual(r.returncode, 0, r.stderr)

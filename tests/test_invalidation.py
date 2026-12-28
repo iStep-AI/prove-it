@@ -70,7 +70,7 @@ class FinalizeClaims(unittest.TestCase):
         r = proof.run_invalid_reasons(["x: boom"], ("a" * 40, False))
         self.assertEqual(r, ["evidence problem: x: boom"])
         r = proof.run_invalid_reasons([], (None, False))
-        self.assertTrue(r and "git state of the code is unknown" in r[0])
+        self.assertTrue(r and "not a git checkout" in r[0])
 
     def test_renderer_refuses_to_print_verified_for_an_invalid_run(self):
         claim = {"claim": "a", "verdict": proof.VERIFIED, "reason": "", "evidence": ["T1"], "needs": ["tests"], "why_needs": "", "parts": []}
@@ -132,7 +132,7 @@ class InvalidRunEndToEnd(unittest.TestCase):
         self.assert_nothing_says_verified(*self.run_with([("a" * 40, False), (None, False)]), why="the code changed while the checks were running")
 
     def test_unknown_git_state(self):
-        self.assert_nothing_says_verified(*self.run_with([(None, False), (None, False)]), why="git state of the code is unknown")
+        self.assert_nothing_says_verified(*self.run_with([(None, False), (None, False)]), why="not a git checkout")
 
     def test_stale_or_refused_results_file(self):
         d = tempfile.mkdtemp(prefix="prove-it-inv-")
@@ -199,7 +199,7 @@ class RealGitChanges(unittest.TestCase):
         with open(os.path.join(d, "r.json")) as f:
             rep = json.load(f)
         self.assertEqual((code, rep["claims"][0]["verdict"]), (3, "NOT VERIFIED"), stdout)
-        self.assertIn("git state of the code is unknown", rep["claims"][0]["reason"])
+        self.assertIn("not a git checkout", rep["claims"][0]["reason"])
 
     def test_our_own_screenshot_folder_is_not_a_code_change(self):
         d = tempfile.mkdtemp(prefix="prove-it-own-")

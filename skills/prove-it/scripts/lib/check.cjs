@@ -6,30 +6,30 @@ const path = require('path');
 const { DEVICE_DEFS, contextOptions } = require('./devices.cjs');
 const { attachHeaders, headersFor } = require('./headers.cjs');
 const { pageProbe, judge, autoScroll } = require('./probe.cjs');
-const { checkLink, blockedHostName } = require('./netguard.cjs');
+const { checkLink } = require('./netguard.cjs');
+const { refuseReason, guardRoutes, resolveNavigation } = require('./browserguard.cjs');
 
 async function checkDevice(pw, browser, id, url, opts) {
   const def = DEVICE_DEFS[id];
   const ctxOpts = contextOptions(pw, def);
-  const ctx = await browser.newContext({ ...ctxOpts, ignoreHTTPSErrors: false });
-  await attachHeaders(ctx, new URL(url).origin, opts.headers);
-  // A page on a public host has no business calling loopback, private or metadata addresses on THIS machine's network: block those
-  // (by address or by local-looking name) so a hostile page cannot use the browser as a probe. A page the user named on localhost or a
-  // private network is exempt (they asked to test it, and it calls its own API there).
-  if (!blockedHostName(new URL(url).hostname)) {
-    await ctx.route('**/*', (route) => {
-      let u; try { u = new URL(route.request().url()); } catch (e) { return route.fallback(); }
-      return blockedHostName(u.hostname) ? route.abort('blockedbyclient') : route.fallback();
-    });
-  }
+  const origin = new URL(url).origin;
+  const resolve = opts._resolve; // internal: lets the tests stand in for DNS; no command-line option sets it
+  // A page on a public host has no business calling loopback, private or metadata addresses on THIS machine's network, so every
+  // request it makes (and every redirect hop) is judged by browserguard.cjs. A page the user named on localhost or a private
+  // network is exempt (they asked to test it, and it calls its own API there).
+  const guarded = !(await refuseReason(url, resolve));
+  const ctx = await browser.newContext({ ...ctxOpts, ignoreHTTPSErrors: false, ...(guarded ? { serviceWorkers: 'block' } : {}) });
+  const refused = [];
+  if (guarded) await guardRoutes(ctx, { origin, headers: opts.headers, resolve, onRefuse: (x) => refused.push(x) });
+  else await attachHeaders(ctx, origin, opts.headers);
   const page = await ctx.newPage();
   const rec = {
     id, label: def.label, kind: def.kind, requestedUrl: url,
     viewport: ctxOpts.viewport, status: null, finalUrl: null, title: '', loadMs: null, navError: null,
-    consoleErrors: [], pageErrors: [], failedRequests: [], overflow: null, offscreen: [], tapTargets: null,
+    consoleErrors: [], pageErrors: [], failedRequests: [], refusedRequests: refused, overflow: null, offscreen: [], tapTargets: null,
     viewportMeta: null, expectText: [], screenshot: null, fold: null,
   };
-  const pageOrigin = new URL(url).origin;
+  const pageOrigin = origin;
   const shortUrl = (u) => { try { const o = new URL(u); return (o.host + o.pathname).slice(0, 60); } catch (e) { return String(u).slice(0, 60); } };
   const thirdParty = (u) => { try { const o = new URL(u); return /^https?:$/.test(o.protocol) && o.origin !== pageOrigin; } catch (e) { return false; } };
   rec.thirdPartyIssues = [];
@@ -53,7 +53,14 @@ async function checkDevice(pw, browser, id, url, opts) {
   let probe = null;
   const t0 = Date.now();
   try {
-    const resp = await page.goto(url, { waitUntil: 'load', timeout: opts.timeout });
+    let target = url;
+    if (guarded) { // open the page at the URL it really lands on (hops judged by hand), so the results describe that URL
+      const nav = await resolveNavigation(ctx, url, { origin, headers: opts.headers, resolve });
+      if (nav.refused) { refused.push(nav.refused); throw new Error(`refused: ${nav.refused.url} (${nav.refused.reason})`); }
+      if (nav.error && /too many redirects/.test(nav.error)) throw new Error(nav.error);
+      target = nav.url;
+    }
+    const resp = await page.goto(target, { waitUntil: 'load', timeout: opts.timeout });
     rec.loadMs = Date.now() - t0;
     rec.status = resp ? resp.status() : null;
     rec.finalUrl = page.url();

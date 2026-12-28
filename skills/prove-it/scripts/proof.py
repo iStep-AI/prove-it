@@ -24,7 +24,7 @@ import time
 import urllib.parse
 import uuid
 
-VERSION = "0.1.13"
+VERSION = "0.1.14"
 DEFAULT_MAX_AGE_MIN = 60
 MAX_AGE_LIMIT_MIN = 24 * 60
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -333,9 +333,8 @@ def check_results_fresh(data, targets, head=None, dirty=False, now=None, max_age
     if have not in [_norm_url(t) for t in targets]:
         raise ProofError(f"refused: the results are for {data.get('url')}, not the target page ({', '.join(targets)})")
     if not head:
-        raise ProofError("refused: the git state of the code is unknown (not a git repository, git is missing or failing, or "
-                         "there is no commit yet), so saved results cannot be shown to match this code. Run the check "
-                         "with --url instead, or run in a git checkout")
+        raise ProofError("refused: this folder is not a git checkout (or git failed, or there is no commit yet), so saved results "
+                         "cannot be tied to this code. Run the check with --url instead, or run in a git checkout with a commit")
     sha = str(data.get("gitSha") or "")
     if len(sha) < 7:
         raise ProofError("refused: the results do not record the code version they were taken at. Re-run the page check "
@@ -375,8 +374,9 @@ def _device_is_bad(d: dict) -> bool:
     return False
 
 
-def evidence_from_results(data, label_prefix: str, base_dir: str = "") -> list:
-    """Turn parsed results into evidence dicts of kind devices (+ text, + links when they were requested)."""
+def evidence_from_results(data, label_prefix: str, base_dir: str = "", saved: bool = False) -> list:
+    """Turn parsed results into evidence dicts of kind devices (+ text, + links when they were requested). saved=True marks
+    evidence read from a saved results file: it is shown, but it can never make a claim VERIFIED on its own (see _demote_saved)."""
     r = parse_device_results(data)
     out = []
     devs = r["devices"]
@@ -420,6 +420,8 @@ def evidence_from_results(data, label_prefix: str, base_dir: str = "") -> list:
             out.append({"kind": "links", "url": r["url"], "status": "failed" if broken else "passed",
                         "reason": (f"{len(broken)} of {lk['checked']} links broken" if broken else f"{lk['checked']} links OK"),
                         "broken": broken, **crawl})
+    for e in out:
+        e["saved"] = bool(saved)
     return out
 
 
@@ -980,6 +982,21 @@ def _site_scope_part(evidence):
     return _part("every page of the site", "missing", why=why)
 
 
+def _demote_saved(parts: list, evidence: list) -> list:
+    """Evidence read from a saved --results file can never make a part OK by itself: prove-it cannot tell a genuine results file
+    from a hand-written one. A part that is OK only because of saved evidence becomes 'saved' (shown, but it counts as not proven).
+    A part that the SAME run also re-checked live (a --url check of that page and device) stays OK. A failure stays a failure."""
+    saved = {e["id"] for e in evidence if e.get("saved")}
+    out = []
+    for p in parts:
+        ids = p.get("evidence") or []
+        if p["state"] == "ok" and ids and all(i in saved for i in ids):
+            p = dict(p, state="saved", why="seen in saved results (not re-checked in this run): " + ", ".join(ids)
+                     + ". Run the check again with --url to prove it")
+        out.append(p)
+    return out
+
+
 def judge_clause(clause: str, tags: list, evidence: list, saw=None) -> dict:
     """Judge one clause: work out every part it names, then give each part its own verdict. Returns
     {need, why, parts, unscoped}."""
@@ -1028,7 +1045,7 @@ def judge_clause(clause: str, tags: list, evidence: list, saw=None) -> dict:
         if tparts and "text" in need and _NEGATION.search(wording):
             parts.append(_part("text is absent", "missing", why="the claim says a text is NOT on the page (or is gone), but --expect-text only "
                                "checks that a text IS there; a text check cannot prove absence. Say what is on the page instead"))
-    return {"need": need, "why": why, "parts": parts, "unscoped": False}
+    return {"need": need, "why": why, "parts": _demote_saved(parts, evidence), "unscoped": False}
 
 
 def judge_claim(raw: str, evidence: list, saw=None) -> dict:
@@ -1051,8 +1068,8 @@ def judge_claim(raw: str, evidence: list, saw=None) -> dict:
     res["why_needs"] = "; ".join(whys)
     parts = res["parts"]
     failed = [p["why"] or f"{p['part']} failed" for p in parts if p["state"] == "failed"]
-    missing = [p["why"] or f"{p['part']}: no evidence" for p in parts if p["state"] == "missing"]
-    res["evidence"] = list(dict.fromkeys(i for p in parts if p["state"] in ("ok", "failed") for i in p["evidence"]))
+    missing = [p["why"] or f"{p['part']}: no evidence" for p in parts if p["state"] in ("missing", "saved")]
+    res["evidence"] = list(dict.fromkeys(i for p in parts if p["state"] in ("ok", "failed", "saved") for i in p["evidence"]))
     notes = [f"{i} has {p['warn']} device warning(s)" for p in parts if p["state"] == "ok" and p["warn"] for i in p["evidence"][:1]]
     if failed:
         res["verdict"], res["reason"] = FAILED, "; ".join(dict.fromkeys(failed))
@@ -1082,8 +1099,9 @@ def run_invalid_reasons(errors, git) -> list:
     checks were running' and every refused or stale results file) and an unknown git state each invalidate the run."""
     reasons = [f"evidence problem: {e}" for e in errors]
     if not git[0]:
-        reasons.append("the git state of the code is unknown (not a git repository, git missing or failing, or no commit yet), so "
-                       "nothing shows which version of the code was checked or that it stayed the same during the checks")
+        reasons.append("this folder is not a git checkout (or git failed, or there is no commit yet), so prove-it cannot tell which "
+                       "version of the code was checked or that it stayed the same during the checks. No claim can be called verified here: "
+                       "run it inside a git checkout that has at least one commit")
     return reasons
 
 
@@ -1215,7 +1233,7 @@ def render_markdown(report: dict, out_dir: str) -> str:
             a("")
     devs = [e for e in report["evidence"] if e["kind"] == "devices"]
     for e in devs:
-        a(f"## Page on devices: {e['url']} ({e['id']}: {e['status'].upper()})")
+        a(f"## Page on devices: {e['url']} ({e['id']}: {e['status'].upper()}{', SAVED RESULTS, not re-checked in this run' if e.get('saved') else ''})")
         a("")
         a(f"{e['reason']}. Checked {e.get('generatedAt', '')}.")
         a("")
@@ -1247,12 +1265,12 @@ def render_markdown(report: dict, out_dir: str) -> str:
             a("")
     for e in report["evidence"]:
         if e["kind"] == "text":
-            a(f"## Text on the page ({e['id']}: {e['status'].upper()})")
+            a(f"## Text on the page ({e['id']}: {e['status'].upper()}{', SAVED RESULTS, not re-checked in this run' if e.get('saved') else ''})")
             a("")
             a(f"{e['url']}: {e['reason']}.")
             a("")
         elif e["kind"] == "links":
-            a(f"## Links ({e['id']}: {e['status'].upper()})")
+            a(f"## Links ({e['id']}: {e['status'].upper()}{', SAVED RESULTS, not re-checked in this run' if e.get('saved') else ''})")
             a("")
             a(f"{e['url']}: {e['reason']}.")
             for b in e.get("broken", [])[:15]:
@@ -1400,7 +1418,7 @@ def main(argv=None) -> int:
             with open(path, encoding="utf-8") as f:
                 data = json.load(f)
             check_results_fresh(data, targets, head=git[0], dirty=git[1], max_age_min=args.max_age)
-            evidence += evidence_from_results(data, "D", base_dir=os.path.dirname(os.path.abspath(path)))
+            evidence += evidence_from_results(data, "D", base_dir=os.path.dirname(os.path.abspath(path)), saved=True)
         except (OSError, ValueError, ProofError) as e:
             errors.append(f"{path}: {e}")
 
@@ -1430,10 +1448,12 @@ def main(argv=None) -> int:
         "claims": claims, "evidence": evidence, "saw": args.saw, "errors": errors, "invalid": invalid,
         "not_verified": args.not_verified + auto_not_verified(evidence, args.saw, args.links)
         + ([f"Page results came from a saved file ({', '.join(args.results)}), not from a run of this command. prove-it cannot tell a genuine "
-            "results file from a hand-written one: it checks only its age, page and commit. Use --url to have prove-it run the check itself."]
+            "results file from a hand-written one, so what it shows is marked SAVED and never makes a claim count as verified. A claim is only verified "
+            "when the same page and device were re-checked in this run: use --url to have prove-it run the check itself."]
            if args.results else [])
-        + ([] if git[0] else ["Which version of the code was checked: the git state is unknown here (not a git repository, git "
-                              "missing or failing, or no commit yet), so these results cannot be tied to a commit."]),
+        + ([] if git[0] else ["Which version of the code was checked: this folder is not a git checkout (or git failed, or there is no commit "
+                              "yet), so prove-it cannot tie the evidence to one version of the code. No claim here can be called verified. Run it "
+                              "inside a git checkout that has at least one commit."]),
     }
     report["overall"] = overall_verdict(claims, evidence)
     if invalid and report["overall"] == VERIFIED:  # defence in depth: finalize_claims already left no VERIFIED claim

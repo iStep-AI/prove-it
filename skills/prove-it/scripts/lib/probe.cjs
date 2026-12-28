@@ -81,6 +81,7 @@ function judge(d, opts) {
       else if (path(a) !== path(b)) warns.push(`the URL redirected to ${d.finalUrl}; these results describe that page`);
     } catch (e) { /* unparseable URLs are reported by the load itself */ }
   }
+  if ((d.refusedRequests || []).length) problems.push(`prove-it refused ${d.refusedRequests.length} request(s) to internal addresses (this page, or a redirect from it, tried to reach this machine's network): ${d.refusedRequests[0].url.slice(0, 100)} (${d.refusedRequests[0].reason})`);
   if (d.consoleErrors.length) problems.push(`${d.consoleErrors.length} console error(s): ${d.consoleErrors[0].slice(0, 140)}`);
   if (d.pageErrors.length) problems.push(`${d.pageErrors.length} uncaught page error(s): ${d.pageErrors[0].slice(0, 140)}`);
   if (d.failedRequests.length) problems.push(`${d.failedRequests.length} failed/4xx/5xx request(s): ${d.failedRequests[0].slice(0, 140)}`);
