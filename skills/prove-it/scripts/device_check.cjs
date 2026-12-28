@@ -54,7 +54,7 @@ async function main() {
   // is not proxied: the user asked to test it.
   let egress = null;
   if (await isPublicTarget(opts.url)) {
-    try { egress = await startEgressProxy({ target: opts.url, externalLinks: opts.externalLinks }); } catch (e) {
+    try { egress = await startEgressProxy({ target: opts.url }); } catch (e) {
       console.error('error: ' + e.message + '\n  The page was not opened: a public page is only checked through the egress proxy (fail closed).');
       return 2;
     }
@@ -66,7 +66,7 @@ async function main() {
     console.error('Could not start Chromium: ' + String(e.message).split('\n')[0] + '\n  Run: npx playwright@1.62.1 install chromium');
     return 2;
   }
-  const results = { tool: 'prove-it/device_check', version: VERSION, url: opts.url, generatedAt: new Date().toISOString(), runId: opts.runId || null, gitSha: opts.gitSha || null, gitDirty: !!opts.gitDirty, gitTree: opts.gitTree || null, devices: [], links: null, summary: null, contactSheet: null };
+  const results = { generator: 'prove-it', schemaVersion: 1, tool: 'prove-it/device_check', version: VERSION, url: opts.url, generatedAt: new Date().toISOString(), runId: opts.runId || null, gitSha: opts.gitSha || null, gitDirty: !!opts.gitDirty, gitTree: opts.gitTree || null, devices: [], links: null, summary: null, contactSheet: null };
   try {
     for (const id of opts.devices) {
       results.devices.push(await checkDevice(pw, browser, id, opts.url, opts));

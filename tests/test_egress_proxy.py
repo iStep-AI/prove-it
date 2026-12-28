@@ -1,4 +1,4 @@
-"""0.1.15: every byte the browser sends for a PUBLIC page goes through one chokepoint, the egress proxy (lib/egressproxy.cjs), which
+"""0.1.15/0.1.16: every byte the browser sends for a PUBLIC page goes through one chokepoint, the egress proxy (lib/egressproxy.cjs), which
 resolves a name once, judges every address and connects to that exact address. The claim is asserted on the internal server's own
 connection counter (it must stay ZERO) and on the list of addresses the proxy was willing to dial.
 Browser tests run only when node, Playwright and Chromium are available. A page is made to look public by a stand-in for DNS
@@ -71,7 +71,10 @@ class BrowserCannotReachInternalServices(unittest.TestCase):
     def setUpClass(cls):
         cls.internal = serve({})
         cls.control = serve({})
-        cls.other = serve({"/landing": html("landed")})
+        GIF = bytes.fromhex("47494638396101000100800000000000ffffff21f90401000000002c00000000010001000002024401003b")
+        cls.other = serve({"/landing": html("landed"), "/font.css": (200, {"Content-Type": "text/css"}, b"body{}"),
+                           "/analytics.js": (200, {"Content-Type": "application/javascript"}, b"/* analytics */"),
+                           "/pixel.gif": (200, {"Content-Type": "image/gif"}, GIF), "/cdn.png": (200, {"Content-Type": "image/gif"}, GIF)})
         ip, cp, op = cls.internal.server_address[1], cls.control.server_address[1], cls.other.server_address[1]
         I = f"{ip}"
 
@@ -102,6 +105,9 @@ class BrowserCannotReachInternalServices(unittest.TestCase):
                 "/to-other-h": redirect(f"http://other-site.example.test:{op}/landing"),
                 "/loop": redirect("/loop"),
                 "/plain": html("plain public page"),
+                "/third-party": html(f'<link rel="stylesheet" href="http://other-site.example.test:{op}/font.css"><script src="http://other-site.example.test:{op}/analytics.js"></script>'
+                                     f'<img src="http://www.other-site.example.test:{op}/pixel.gif"><img src="/own.png">'),
+                "/third-and-internal": html(f'<img src="http://other-site.example.test:{op}/cdn.png"><img src="http://127.0.0.1:{I}/pix">'),
                 "/ctl": html('<img src="/ctl-img">'), "/ctl-img": redirect(f"http://127.0.0.1:{cp}/control-hit"),
             }.get(path)
 
@@ -109,18 +115,21 @@ class BrowserCannotReachInternalServices(unittest.TestCase):
         pp = cls.pub.server_address[1]
         site = f"http://public-site.example.test:{pp}"
         scenarios = [
-            {"name": "subresources", "url": site + "/", "externalLinks": True},
-            {"name": "names", "url": site + "/names", "externalLinks": True},
-            {"name": "xhr", "url": site + "/xhr", "externalLinks": True},
-            {"name": "ws", "url": site + "/ws", "externalLinks": True},
-            {"name": "flip", "url": site + "/flip", "externalLinks": True},
-            {"name": "navigation", "url": site + "/go", "externalLinks": True},
-            {"name": "chain", "url": site + "/chain", "externalLinks": True},
-            {"name": "rebind-nav", "url": site + "/rebind-nav", "externalLinks": True},
-            {"name": "metadata", "url": site + "/meta", "externalLinks": True},
+            {"name": "subresources", "url": site + "/"},
+            {"name": "names", "url": site + "/names"},
+            {"name": "xhr", "url": site + "/xhr"},
+            {"name": "ws", "url": site + "/ws"},
+            {"name": "flip", "url": site + "/flip"},
+            {"name": "navigation", "url": site + "/go"},
+            {"name": "chain", "url": site + "/chain"},
+            {"name": "rebind-nav", "url": site + "/rebind-nav"},
+            {"name": "metadata", "url": site + "/meta"},
             {"name": "old", "url": site + "/old"},
-            {"name": "to-other", "url": site + "/to-other-h", "headers": {"X-Bypass": "tok123"}, "externalLinks": True},
+            {"name": "to-other", "url": site + "/to-other-h", "headers": {"X-Bypass": "tok123"}},
             {"name": "to-other-refused", "url": site + "/to-other"},
+            # 0.1.16: public third-party files (fonts, analytics, a CDN) are allowed on any host, with no flag, and listed as information
+            {"name": "third-party", "url": site + "/third-party", "headers": {"X-Bypass": "tok123"}},
+            {"name": "third-party-and-internal", "url": site + "/third-and-internal"},
             {"name": "plain-with-header", "url": site + "/plain", "headers": {"X-Bypass": "tok123"}},
             {"name": "loop", "url": site + "/loop"},
             # a page the user named on a local address is not proxied (they asked to test it): the control proves the counter can see a hit
@@ -218,25 +227,51 @@ class BrowserCannotReachInternalServices(unittest.TestCase):
         self.assertTrue(rec["finalUrl"].endswith("/new"), rec["finalUrl"])  # reported as the URL it landed on, not the first one
         self.assertIn("redirected", " ".join(rec["warnings"]))
 
-    def test_redirect_to_another_public_site_needs_external_links_and_the_header_stays_home(self):
-        # without --external-links another site is refused, and its server is never contacted
-        rec = self.res["to-other-refused"]
-        self.assertTrue(rec["refusedRequests"], rec)
-        self.assertIn("--external-links", self.reasons("to-other-refused"))
-        self.assertEqual({x["kind"] for x in rec["refusedRequests"]}, {"other-site"})
-        self.assertTrue(any("other sites" in p and "--external-links" in p for p in rec["problems"]), rec["problems"])
-        self.assertEqual({x["kind"] for x in self.res["names"]["refusedRequests"]}, {"internal"})
-        self.assertEqual(rec["verdict"], "fail")
-        # with it, the redirect works, and the header you gave goes to the named site only
-        rec = self.res["to-other"]
-        self.assertEqual((rec["navError"], rec["refusedRequests"]), (None, []))
-        self.assertTrue(rec["finalUrl"].startswith("http://other-site.example.test"), rec["finalUrl"])
+    def test_a_redirect_to_another_public_site_is_allowed_by_the_proxy_but_fails_the_device_and_the_header_stays_home(self):
+        # 0.1.16: the proxy no longer needs a flag to reach another PUBLIC site (nothing is refused), but a navigation that lands on
+        # another site is still a failed device: the numbers would describe that other page.
+        for name in ("to-other-refused", "to-other"):
+            rec = self.res[name]
+            self.assertEqual((rec["navError"], rec["refusedRequests"]), (None, []), name)
+            self.assertTrue(rec["finalUrl"].startswith("http://other-site.example.test"), rec["finalUrl"])
+            self.assertEqual(rec["verdict"], "fail", name)
+            self.assertTrue(any("redirected to another site" in p for p in rec["problems"]), rec["problems"])
+            self.assertNotEqual(self.claim(rec)["verdict"], proof.VERIFIED, name)
         sent = [h for p, h in self.pub.seen if p == "/to-other-h"]
         self.assertTrue(sent and all(h.get("x-bypass") == "tok123" for h in sent), sent)
         landed = [h for p, h in self.other.seen if p == "/landing"]
         self.assertTrue(landed, "the other site was not reached")
-        self.assertFalse([h for h in landed if "x-bypass" in h], landed)
-        self.assertEqual(len(landed), len(self.other.seen))  # and the refused run added no hits (only the allowed run reached it)
+        self.assertFalse([h for h in landed if "x-bypass" in h], landed)  # the header you gave goes to the named site only
+        self.assertEqual({x["kind"] for x in self.res["names"]["refusedRequests"]}, {"internal"})
+
+    def test_public_third_party_files_load_on_any_host_without_a_flag_and_are_listed_as_information(self):
+        rec = self.res["third-party"]
+        self.assertEqual((rec["status"], rec["navError"], rec["refusedRequests"]), (200, None, []))
+        self.assertEqual(rec["thirdPartyHosts"], ["other-site.example.test"])  # www. counts as the same host; our own site is not listed
+        self.assertIn(rec["verdict"], ("pass", "warn"), rec["problems"])
+        self.assertEqual(rec["problems"], [])  # not a failure
+        for path in ("/font.css", "/analytics.js", "/pixel.gif"):
+            self.assertIn(path, [p for p, _ in self.other.seen], path)  # really loaded
+        self.assertFalse([h for p, h in self.other.seen if p in ("/font.css", "/analytics.js") and "x-bypass" in h])  # the header stays on the named site
+        claim = self.claim(rec)
+        self.assertEqual(claim["verdict"], proof.VERIFIED, claim)
+        # ...and the report lists the host as information
+        ev = proof.evidence_from_results({"url": rec["requestedUrl"], "generatedAt": "2026-12-28T00:00:00Z", "devices": [rec]}, "D")
+        proof.assign_ids(ev)
+        c = proof.judge_claim(f"[devices] {rec['requestedUrl']} fits on a desktop", ev)
+        md = proof.render_markdown({"overall": proof.overall_verdict([c], ev), "generated": "2026-12-28 00:00", "git": None, "claims": [c], "evidence": ev,
+                                    "saw": [], "errors": [], "not_verified": [], "invalid": []}, ".")
+        info = [ln for ln in md.splitlines() if ln.startswith("- info")]
+        self.assertEqual(len(info), 1, md)
+        self.assertIn("other-site.example.test", info[0])
+        self.assertIn("not a failure", info[0])
+
+    def test_a_third_party_host_is_still_never_a_way_to_an_internal_address(self):
+        rec = self.res["third-party-and-internal"]
+        self.assertEqual(rec["verdict"], "fail")
+        self.assertEqual({x["kind"] for x in rec["refusedRequests"]}, {"internal"})
+        self.assertIn("other-site.example.test", rec["thirdPartyHosts"])
+        self.assertNotIn("127.0.0.1", rec["thirdPartyHosts"])  # a refused request is a failure, not information
 
     def test_header_reaches_the_named_public_origin(self):
         rec = self.res["plain-with-header"]
@@ -334,16 +369,19 @@ class ProxyUnit(unittest.TestCase):
         self.assertIn("403", got["a"])
         self.assertEqual(got["dials"], 1)  # only the public one was connected to
 
-    def test_another_site_is_refused_unless_external_links_was_given(self):
+    def test_another_public_site_is_allowed_after_the_same_address_judging(self):
         got = js(self.PRE + """const out={};
-          let m=await mk(false);out.same=(await get(m.p,'http://good.example/')).status;out.www=(await get(m.p,'http://www.good.example/')).status;
-          const r=await get(m.p,'http://cdn.example/lib.js');out.otherNo=r.status;out.otherBody=r.body;out.dials=m.dials.length;out.reason=m.p.refusals[0].reason;await m.done();
-          m=await mk(true);out.otherYes=(await get(m.p,'http://cdn.example/lib.js')).status;
-          out.internalStillRefused=(await get(m.p,'http://127.0.0.1/')).status;await m.done();console.log(JSON.stringify(out))""")
-        self.assertEqual((got["same"], got["www"], got["otherNo"], got["otherYes"], got["internalStillRefused"]), (200, 200, 403, 200, 403))
-        self.assertIn("--external-links", got["reason"])
-        self.assertIn("refused by prove-it", got["otherBody"])
-        self.assertEqual(got["dials"], 2)
+          for(const ext of [false,true]){const m=await mk(ext);const k=ext?'ext':'noext';
+            out[k+'Same']=(await get(m.p,'http://good.example/')).status;out[k+'Www']=(await get(m.p,'http://www.good.example/')).status;
+            out[k+'Cdn']=(await get(m.p,'http://cdn.example/lib.js')).status;                      // another public site: allowed
+            out[k+'Bad']=(await get(m.p,'http://evil.example/x')).status;                            // another site that points inside: refused
+            out[k+'Loop']=(await get(m.p,'http://127.0.0.1/')).status;
+            out[k+'Dials']=m.dials.length;out[k+'Refused']=m.p.refusals.map(r=>r.kind);await m.done();}
+          console.log(JSON.stringify(out))""")
+        for k in ("noext", "ext"):
+            self.assertEqual((got[k + "Same"], got[k + "Www"], got[k + "Cdn"], got[k + "Bad"], got[k + "Loop"]), (200, 200, 200, 403, 403), k)
+            self.assertEqual(got[k + "Dials"], 3, k)  # only the three public requests were dialed
+            self.assertEqual(got[k + "Refused"], ["internal", "internal"], k)
 
     def test_which_pages_are_public(self):
         got = js(self.PRE + """const out={};const lookup=async(h)=>{if(answers[h])return answers[h].map(a=>({address:a}));throw new Error('nx')};

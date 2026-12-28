@@ -1,4 +1,4 @@
-"""0.1.13: the link checker must not be usable to reach internal services (SSRF), and must never read response bodies.
+"""0.1.13/0.1.16: the link checker must not be usable to reach internal services (SSRF), and must never read response bodies.
 Needs node only (no browser), except the last class, which runs the whole CLI and skips without Playwright."""
 import http.server
 import json
@@ -56,8 +56,18 @@ class Recorder(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 
 
+class Counting(http.server.ThreadingHTTPServer):
+    """Counts every TCP connection made to it, not only well-formed requests."""
+    connections = 0
+
+    def get_request(self):
+        r = super().get_request()
+        self.connections += 1
+        return r
+
+
 def serve(routes):
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Recorder)
+    srv = Counting(("127.0.0.1", 0), Recorder)
     srv.seen, srv.routes, srv.dropped = [], routes, False
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv
@@ -83,18 +93,20 @@ class AddressRules(unittest.TestCase):
         ok = js("console.log(JSON.stringify(['example.com','www.istep.dev','a.b.example.org','localhost.example.com'].map(h=>[h,!!g.blockedHostName(h)])))")
         self.assertEqual([h for h, b in ok if b], [])
 
-    def test_every_resolved_address_is_judged_when_connecting(self):
+    def test_every_resolved_address_is_judged_before_connecting(self):
+        # 0.1.16: the link checker uses the egress proxy's own judge (egressjudge.decide): one lookup, every address judged
         got = js("""
-          const dns=require('dns');
-          const ask=(h)=>new Promise((res)=>g.guardedLookup(h,{},(e,a,f)=>res(e?{err:e.code,msg:e.message}:{a,f})));
+          const j=require(%s);
           const answers={public:[{address:'93.184.216.34',family:4}],rebind:[{address:'127.0.0.1',family:4}],mixed:[{address:'93.184.216.34',family:4},{address:'10.0.0.5',family:4}],meta:[{address:'169.254.169.254',family:4}],v6:[{address:'fd00::1',family:6}]};
-          dns.lookup=(h,o,cb)=>cb(null,answers[h.split('.')[0]]);
-          const out={};for(const k of Object.keys(answers)) out[k]=await ask(k+'.example.com');
-          console.log(JSON.stringify(out));""")
-        self.assertEqual(got["public"]["a"], "93.184.216.34")
+          let asked=0;const lookup=async(h)=>{asked++;const a=answers[h.split('.')[0]];if(!a)throw new Error('nx');return a};
+          const out={};for(const k of Object.keys(answers)) out[k]=await j.decide(k+'.example.com',{lookup});
+          out.asked=asked;out.gone=await j.decide('gone.example.com',{lookup});
+          console.log(JSON.stringify(out));""" % json.dumps(os.path.join(SCRIPTS, "lib", "egressjudge.cjs")))
+        self.assertEqual(got["public"]["addrs"][0]["address"], "93.184.216.34")
         for k in ("rebind", "mixed", "meta", "v6"):
-            self.assertEqual(got[k]["err"], "PROVEIT_REFUSED", (k, got[k]))
-            self.assertIn("internal address", got[k]["msg"])
+            self.assertIn("internal address", got[k]["refused"], (k, got[k]))
+        self.assertEqual(got["asked"], 5)  # exactly one lookup per name
+        self.assertTrue(got["gone"]["unresolved"])
 
 
 @unittest.skipUnless(NODE, "node is not installed")
@@ -195,6 +207,93 @@ class RedirectsAndBodies(unittest.TestCase):
             self.assertEqual(secret.seen, [])
         finally:
             secret.shutdown()
+
+    HOOKS = """const dials=[],looks=[];const hooks={_lookup:async(h)=>{looks.push(h);return ANS[h]||(()=>{throw new Error('nx')})()},
+        _dial:(a,p)=>{dials.push(a);return {host:'127.0.0.1',port:p}}};"""
+
+    def test_a_named_public_host_that_resolves_inside_is_refused_and_nothing_is_contacted(self):
+        # 0.1.16: the origin you named is judged like every other host. The test resolver says site.example.test is 127.0.0.1.
+        secret = serve({"/x": (200, {})})
+        port = secret.server_address[1]
+        try:
+            r = js(f"""
+              const ANS={{'site.example.test':[{{address:'127.0.0.1',family:4}}],'mixed.example.test':[{{address:'93.184.216.34',family:4}},{{address:'10.0.0.5',family:4}}],
+                          'meta.example.test':[{{address:'169.254.169.254',family:4}}],'v6.example.test':[{{address:'::ffff:127.0.0.1',family:6}}]}};
+              {self.HOOKS}
+              const out={{}};
+              for(const h of ['site','mixed','meta','v6']){{
+                const o='http://'+h+'.example.test:{port}';
+                out[h]=await g.checkLink(o+'/x',o,{{externalLinks:false,...hooks}},()=>null);   // the NAMED origin
+              }}
+              out.dials=dials.length;out.looks=looks.length;
+              console.log(JSON.stringify(out));""")
+            for h in ("site", "mixed", "meta", "v6"):
+                self.assertIn("internal address", r[h]["refused"] or "", (h, r[h]))
+                self.assertIsNone(r[h]["error"], h)
+            self.assertEqual((r["dials"], r["looks"]), (0, 4))
+            self.assertEqual(secret.connections, 0, "an internal service was connected to")
+            self.assertEqual(secret.seen, [])
+        finally:
+            secret.shutdown()
+
+    def test_a_named_public_host_is_resolved_once_connected_to_that_address_and_gets_its_headers(self):
+        # control for the test above (the counter can see a hit) and the no-second-lookup rule
+        site = serve({"/ok": (200, {})})
+        port = site.server_address[1]
+        try:
+            r = js(f"""
+              const ANS={{'site.example.test':[{{address:'93.184.216.34',family:4}}]}};
+              {self.HOOKS}
+              const o='http://site.example.test:{port}';
+              const r=await g.checkLink(o+'/ok',o,{{externalLinks:false,...hooks}},(t)=>({{'x-bypass':'1'}}));
+              console.log(JSON.stringify({{r,dials,looks}}));""")
+            self.assertEqual((r["r"]["status"], r["r"]["error"], r["r"]["refused"]), (200, None, None))
+            self.assertEqual(r["dials"], ["93.184.216.34"])  # the judged address, and only that one
+            self.assertEqual(r["looks"], ["site.example.test"])  # ONE lookup: no second one at connect time
+            self.assertEqual(site.connections, 1)
+            self.assertEqual(site.seen, ["/ok"])
+        finally:
+            site.shutdown()
+
+    def test_a_public_name_that_redirects_to_a_public_name_that_points_inside_is_refused(self):
+        secret = serve({"/x": (200, {})})
+        site = serve({})
+        sp, ip = site.server_address[1], secret.server_address[1]
+        site.routes["/go"] = (302, {"Location": f"http://evil.example.test:{ip}/x"})
+        try:
+            r = js(f"""
+              const ANS={{'site.example.test':[{{address:'93.184.216.34',family:4}}],'evil.example.test':[{{address:'127.0.0.1',family:4}}]}};
+              {self.HOOKS}
+              const o='http://site.example.test:{sp}';
+              const r=await g.checkLink(o+'/go',o,{{externalLinks:true,...hooks}},()=>null);
+              console.log(JSON.stringify({{r,dials}}));""")
+            self.assertIn("internal address", r["r"]["refused"])
+            self.assertEqual(r["dials"], ["93.184.216.34"])  # only the first hop was connected to
+            self.assertEqual(secret.connections, 0)
+        finally:
+            site.shutdown()
+            secret.shutdown()
+
+    def test_an_unresolvable_name_is_an_error_not_a_refusal(self):
+        r = js("""
+          const ANS={};
+          """ + self.HOOKS + """
+          const o='http://site.example.test';
+          console.log(JSON.stringify(await g.checkLink(o+'/x',o,{externalLinks:false,...hooks},()=>null)));""")
+        self.assertIsNone(r["refused"])
+        self.assertIn("cannot resolve", r["error"])
+
+    def test_a_page_named_on_a_local_address_still_checks_its_own_links(self):
+        # the user asked to test a local page: its own origin is not judged (other hosts still are: see the redirect tests)
+        site = serve({"/a": (200, {})})
+        origin = f"http://127.0.0.1:{site.server_address[1]}"
+        try:
+            r = self.check(origin + "/a", origin)
+            self.assertEqual((r["status"], r["refused"], r["error"]), (200, None, None))
+            r = self.check(origin.replace("127.0.0.1", "localhost") + "/a", origin.replace("127.0.0.1", "localhost"))
+            self.assertEqual(r["refused"], None)
+        finally:
+            site.shutdown()
 
     def test_response_bodies_are_never_read(self):
         slow = serve({"/big": (200, {}, "slow body")})

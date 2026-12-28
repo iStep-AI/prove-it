@@ -13,8 +13,8 @@ async function checkDevice(pw, browser, id, url, opts) {
   const def = DEVICE_DEFS[id];
   const ctxOpts = contextOptions(pw, def);
   const origin = new URL(url).origin;
-  // A page on a public host has no business calling loopback, private or metadata addresses on THIS machine's network. For such a
-  // page the browser was started pointing at the egress proxy (egressproxy.cjs), which judges and connects every request, so the
+  // A page on a public host has no business calling loopback, private or metadata addresses on THIS machine's network (public third-party
+  // sites are fine). For such a page the browser was started pointing at the egress proxy (egressproxy.cjs), which judges and connects every request, so the
   // context here is built on it. If the proxy is missing the check does not run (fail closed). A page the user named on localhost
   // or a private network is not proxied (they asked to test it, and it calls its own API there).
   const lookup = opts._lookup; // internal: lets the tests stand in for DNS; no command-line option sets it
@@ -36,6 +36,12 @@ async function checkDevice(pw, browser, id, url, opts) {
   const shortUrl = (u) => { try { const o = new URL(u); return (o.host + o.pathname).slice(0, 60); } catch (e) { return String(u).slice(0, 60); } };
   const thirdParty = (u) => { try { const o = new URL(u); return /^https?:$/.test(o.protocol) && o.origin !== pageOrigin; } catch (e) { return false; } };
   rec.thirdPartyIssues = [];
+  // Other sites this page asked for (fonts, analytics, a CDN): listed in the report as information, not as failures. The egress
+  // proxy has already judged each one (internal addresses are refused whatever the name), so a host listed here was reachable.
+  const siteOf = (h) => String(h).toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '').replace(/^www\./, '');
+  const pageSite = siteOf(new URL(url).hostname);
+  const hosts = new Set();
+  page.on('request', (r) => { try { const o = new URL(r.url()); if (/^https?:$/.test(o.protocol) && siteOf(o.hostname) !== pageSite) hosts.add(siteOf(o.hostname)); } catch (e) { /* not a URL */ } });
   page.on('console', (m) => {
     if (m.type() !== 'error') return;
     const loc = m.location() && m.location().url;
@@ -97,6 +103,9 @@ async function checkDevice(pw, browser, id, url, opts) {
     if (rec.navError && refused.length) rec.navError = `refused: ${refused[0].url} (${refused[0].reason})`;
     else if (landedOnRefusal) rec.navError = `refused: ${landedOnRefusal.url} (${landedOnRefusal.reason})`;
   }
+  const refusedHost = (x) => { const t = String(x.url); try { return siteOf(/^https?:/i.test(t) ? new URL(t).hostname : t.replace(/:\d+$/, '')); } catch (e) { return ''; } };
+  const refusedHosts = new Set(refused.map(refusedHost));
+  rec.thirdPartyHosts = [...hosts].filter((h) => !refusedHosts.has(h)).sort().slice(0, 50); // refused ones are failures, not info
   await ctx.close();
   return judge(rec, opts);
 }
@@ -111,8 +120,9 @@ async function checkLinks(pw, browser, url, linkList, opts, probe) {
   const out = { checked: todo.length, skipped: Math.max(0, linkList.length - todo.length), truncated: eligible.length - todo.length,
     external: linkList.length - eligible.length, broken: [], refused: [], results: [] };
   for (const l of todo) {
-    // Redirects are followed by hand (max 5) so every hop is judged: headers only to the named origin, and any other host
-    // must not be an internal address (see netguard.cjs). The response body is never read.
+    // Redirects are followed by hand (max 5) so every hop is judged: headers only to the named origin, and EVERY host (the named
+    // one too, unless you named a local address) is resolved once, judged and connected to like the egress proxy does (see
+    // netguard.cjs). The response body is never read.
     const r = await checkLink(l, origin, opts, (t) => headersFor(t, origin, opts.headers), probe);
     out.results.push({ url: l, status: r.status, error: r.error, ...(r.refused ? { refused: r.refused } : {}) });
     if (r.refused) out.refused.push({ url: l, reason: r.refused });

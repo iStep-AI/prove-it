@@ -8,7 +8,6 @@ const net = require('net');
 const { blockedHostName, blockedAddress } = require('./netguard.cjs');
 
 function normHost(h) { return String(h).toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, ''); }
-const stripWww = (h) => h.replace(/^www\./, '');
 
 function lookupAll(host) {
   return new Promise((resolve, reject) => dns.lookup(host, { all: true }, (e, a) => (e ? reject(e) : resolve(a))));
@@ -27,15 +26,13 @@ async function isPublicTarget(url, lookup) {
   return !addrs.some((a) => blockedAddress(a.address));
 }
 
-// One decision for host:port. Returns { addrs } to connect to, or { refused: reason } (a security refusal, recorded) or
+// One decision for a host. A public third-party host (fonts, analytics, a CDN) is allowed like the page's own: what is refused is an
+// internal address, whatever the name. Returns { addrs } to connect to, or { refused: reason } (a security refusal, recorded) or
 // { unresolved: true } (the name does not exist: the browser just gets an error, nothing is recorded).
 async function decide(host, policy) {
   host = normHost(host);
   const byName = blockedHostName(host);
   if (byName) return { refused: byName, kind: 'internal' };
-  if (!policy.externalLinks && stripWww(host) !== stripWww(policy.targetHost)) {
-    return { refused: `${host} is another site than ${policy.targetHost}; other sites are loaded only with --external-links`, kind: 'other-site' };
-  }
   let addrs;
   if (net.isIP(host)) addrs = [{ address: host, family: net.isIP(host) }];
   else {

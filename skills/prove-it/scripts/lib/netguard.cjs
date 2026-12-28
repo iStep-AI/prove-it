@@ -4,18 +4,18 @@
 //
 // The link checker asks one question per link: "does it answer, and with what status?". It must never become a way to
 // poke at services on the machine or the network it runs on (SSRF), so:
-//   * a hop to the origin the user named is allowed (they asked for that site);
-//   * every other hop (an external link with --external-links, or a redirect target on another host) is refused when its
-//     host is loopback, private, link-local, metadata, a reserved range, or a .local/.internal style name, judged on the
-//     host name AND on every address it resolves to, at the moment of connecting (so a DNS answer that changes between
-//     the check and the connection cannot slip through);
+//   * EVERY hop (the origin you named, another site, a redirect target) goes through the same judgement as the egress proxy
+//     (egressjudge.cjs): judge the host name, resolve it ONCE, judge every address it answered, then connect to one of those
+//     checked addresses. There is no second lookup, so a public-looking name that points inside is refused, and a DNS answer
+//     that changes after the check has nothing to change. The only exemption is the page you named when YOU named it on a
+//     local address or a local-style name (localhost, 127.0.0.1, 192.168.x, .local): you asked to test that;
 //   * a redirect leaves the origin only when --external-links was given;
 //   * response bodies are never read: we look at the status line and headers, then drop the connection.
 
-const dns = require('dns');
 const net = require('net');
 const http = require('http');
 const https = require('https');
+const tls = require('tls');
 
 const BLOCKED_NAMES = /(^|\.)(localhost|local|internal|localdomain|home\.arpa|lan|intranet|corp|private)$/;
 
@@ -60,47 +60,50 @@ function blockedHostName(hostname) {
   return null;
 }
 
-// dns.lookup replacement used for guarded hops: every address the name resolves to must be allowed, judged at connect time.
-function guardedLookup(hostname, options, cb) {
-  if (typeof options === 'function') { cb = options; options = {}; }
-  dns.lookup(hostname, { ...options, all: true }, (err, addrs) => {
-    if (err) return cb(err);
-    const bad = addrs.map((x) => blockedAddress(x.address)).find(Boolean);
-    if (bad) { const e = new Error(`refused: ${hostname} resolves to an internal address (${bad})`); e.code = 'PROVEIT_REFUSED'; return cb(e); }
-    if (options && options.all) return cb(null, addrs);
-    return cb(null, addrs[0].address, addrs[0].family);
-  });
-}
-
 function sameOrigin(a, b) {
   try { return new URL(a).origin === new URL(b).origin; } catch (e) { return false; }
 }
 
 // One request: status line and headers only. The body is never read; the connection is dropped on the response.
-// guard=true applies the internal-address rules (name check now, address check at connect time).
-function probeOnce(target, { guard, headers, timeout }) {
+// guard=true: the host is judged and resolved ONCE by egressjudge.decide (the egress proxy's own function), and the request is
+// written on a socket connected to one of the addresses that were judged (https is then TLS over that socket, checked against
+// the host name). guard=false (only for a page the user named on a local address): a plain request.
+// lookup(host) -> [{address, family}] and dial(address, port) -> {host, port} are test hooks only; no option sets them.
+async function probeOnce(target, { guard, headers, timeout, lookup, dial }) {
+  let u;
+  try { u = new URL(target); } catch (e) { throw new Error('not a URL'); }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+    const e = new Error(`refused: ${u.protocol} is not http(s)`); e.code = 'PROVEIT_REFUSED'; throw e;
+  }
+  const secure = u.protocol === 'https:';
+  const lib = secure ? https : http;
+  let sock = null;
+  let agentOpts = { agent: false };
+  if (guard) {
+    const { decide, dialChecked, lookupAll } = require('./egressjudge.cjs'); // lazy: egressjudge itself requires this file
+    const d = await decide(u.hostname, { lookup: lookup || lookupAll });
+    if (d.refused) { const e = new Error(`refused: ${d.refused}`); e.code = 'PROVEIT_REFUSED'; throw e; }
+    if (d.unresolved) { const e = new Error(`cannot resolve ${u.hostname}`); e.code = 'ENOTFOUND'; throw e; }
+    const raw = await dialChecked(d.addrs, Number(u.port) || (secure ? 443 : 80), dial);
+    sock = secure ? tls.connect({ socket: raw, servername: net.isIP(u.hostname.replace(/^\[|\]$/g, '')) ? undefined : u.hostname }) : raw;
+    sock.on('error', () => {});
+    const agent = new lib.Agent({ keepAlive: false });
+    agent.createConnection = () => sock; // the only socket this request may use is the one connected to the judged address
+    agentOpts = { agent };
+  }
   return new Promise((resolve, reject) => {
-    let u;
-    try { u = new URL(target); } catch (e) { return reject(new Error('not a URL')); }
-    if (u.protocol !== 'http:' && u.protocol !== 'https:') {
-      const e = new Error(`refused: ${u.protocol} is not http(s)`); e.code = 'PROVEIT_REFUSED'; return reject(e);
-    }
-    if (guard) {
-      const why = blockedHostName(u.hostname);
-      if (why) { const e = new Error(`refused: ${why}`); e.code = 'PROVEIT_REFUSED'; return reject(e); }
-    }
-    const lib = u.protocol === 'https:' ? https : http;
     const req = lib.request(u, {
-      method: 'GET', agent: false, timeout,
+      method: 'GET', timeout,
       headers: { 'user-agent': 'Mozilla/5.0 (compatible; prove-it-link-check)', accept: '*/*', ...(headers || {}) },
-      ...(guard ? { lookup: guardedLookup } : {}),
+      ...agentOpts,
     }, (res) => {
       const out = { status: res.statusCode, location: res.headers.location || null };
       res.destroy(); // never read the body
+      if (sock) sock.destroy();
       resolve(out);
     });
     req.on('timeout', () => req.destroy(Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' })));
-    req.on('error', reject);
+    req.on('error', (e) => { if (sock) sock.destroy(); reject(e); });
     req.end();
   });
 }
@@ -108,8 +111,13 @@ function probeOnce(target, { guard, headers, timeout }) {
 // Check one link, following redirects by hand (max 5). Returns { status, error, refused } where refused is a reason string when
 // the link was NOT fully checked on purpose (it is unverified, not broken).
 //   origin: the origin of the page the user named. extraHeadersFor(url): headers allowed for that URL (origin only).
+//   Every hop is judged and connected through egressjudge, named origin included, unless the user named the page on a local
+//   address or a local-style name (judged on the NAME only: a public-looking name that resolves inside is refused).
+//   opts._lookup / opts._dial: test hooks (stand-ins for DNS and for the last step of the connection).
 async function checkLink(link, origin, opts, extraHeadersFor, probe = probeOnce) {
   let target = link; let status = null;
+  let originHost = ''; try { originHost = new URL(origin).hostname; } catch (e) { /* judged below as not local */ }
+  const userNamedLocal = !!originHost && !!blockedHostName(originHost);
   for (let hop = 0; ; hop++) {
     const named = sameOrigin(target, origin);
     if (!named && hop > 0 && !opts.externalLinks) {
@@ -117,7 +125,7 @@ async function checkLink(link, origin, opts, extraHeadersFor, probe = probeOnce)
     }
     let r;
     try {
-      r = await probe(target, { guard: !named, headers: named ? extraHeadersFor(target) : null, timeout: 15000 });
+      r = await probe(target, { guard: !(named && userNamedLocal), headers: named ? extraHeadersFor(target) : null, timeout: 15000, lookup: opts._lookup, dial: opts._dial });
     } catch (e) {
       if (e && e.code === 'PROVEIT_REFUSED') return { status, error: null, refused: String(e.message).replace(/^refused: /, '') };
       return { status, error: String((e && e.message) || e).split('\n')[0] || 'request failed', refused: null };
@@ -133,4 +141,4 @@ async function checkLink(link, origin, opts, extraHeadersFor, probe = probeOnce)
   }
 }
 
-module.exports = { blockedAddress, blockedHostName, guardedLookup, probeOnce, checkLink, sameOrigin };
+module.exports = { blockedAddress, blockedHostName, probeOnce, checkLink, sameOrigin };

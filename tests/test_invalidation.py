@@ -266,6 +266,47 @@ class FileAndCheckerGuards(unittest.TestCase):
             code, _, err = run_main(["--claim", "x", "--out", d])
             self.assertEqual(code, 2)
 
+    def test_only_a_file_with_a_prove_it_marker_is_replaced(self):
+        """0.1.16: a file that merely LOOKS like a report (starts with '# PROOF:', or is JSON containing "overall") is not ours."""
+        with tempfile.TemporaryDirectory() as d:
+            cases = {
+                "report": [("looks-like.md", "# PROOF: VERIFIED\nsomeone else's notes\n"),
+                           ("late-marker.md", "my notes\n<!-- prove-it report -->\n# PROOF: NOT VERIFIED\n"),
+                           ("near-marker.md", "<!-- prove-it report --> and more\n# PROOF: X\n"),
+                           ("json-as-report.md", '{"generator": "prove-it", "schemaVersion": 1}')],
+                "json": [("foreign-overall.json", '{"overall": "NOT VERIFIED", "claims": [], "mine": true}'),
+                         ("only-generator.json", '{"generator": "prove-it"}'),
+                         ("other-generator.json", '{"generator": "other-tool", "schemaVersion": 1, "overall": "x"}'),
+                         ("array.json", '[{"generator": "prove-it", "schemaVersion": 1}]'),
+                         ("not-json.json", '{"generator": "prove-it", "schemaVersion": 1} trailing'),
+                         ("marker-in-text.json", '{"note": "generator prove-it schemaVersion", "overall": 1}')],
+            }
+            for kind, files in cases.items():
+                for name, text in files:
+                    path = os.path.join(d, name)
+                    with open(path, "w") as f:
+                        f.write(text)
+                    argv = ["--claim", "x", "--out", path] if kind == "report" else ["--claim", "x", "--out", os.path.join(d, "P.md"), "--json", path]
+                    code, _, err = run_main(argv)
+                    self.assertEqual(code, 2, (name, err))
+                    self.assertIn("refusing to overwrite", err, name)
+                    with open(path) as f:
+                        self.assertEqual(f.read(), text, name)  # untouched
+
+    def test_what_prove_it_writes_carries_the_markers_and_can_be_replaced(self):
+        with tempfile.TemporaryDirectory() as d:
+            out, js = os.path.join(d, "P.md"), os.path.join(d, "r.json")
+            code, _, err = run_main(["--claim", "x", "--out", out, "--json", js])
+            self.assertEqual(code, 3, err)
+            with open(out) as f:
+                self.assertEqual(f.readline().rstrip("\n"), "<!-- prove-it report -->")
+            with open(js) as f:
+                doc = json.load(f)
+            self.assertEqual((doc["generator"], doc["schemaVersion"]), ("prove-it", 1))
+            self.assertIn("overall", doc)
+            code, _, err = run_main(["--claim", "x", "--out", out, "--json", js])  # second run: replaces its own files
+            self.assertEqual(code, 3, err)
+
     def test_a_previous_report_and_an_empty_file_can_be_replaced(self):
         with tempfile.TemporaryDirectory() as d:
             out, js = os.path.join(d, "P.md"), os.path.join(d, "r.json")

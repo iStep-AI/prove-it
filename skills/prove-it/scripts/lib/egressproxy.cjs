@@ -7,8 +7,8 @@
 // --proxy-bypass-list=<-loopback>, which makes even loopback go through it. Every connection the page can make (images, scripts,
 // frames, XHR/fetch, redirect hops, WebSockets, plain http and https) arrives here as a plain request or a CONNECT, and for each
 // one the proxy:
-//   1. judges the host NAME (loopback, private, link-local, metadata, .local/.internal, ...) and refuses a host that is not the
-//      page's own site unless --external-links was given;
+//   1. judges the host NAME (loopback, private, link-local, metadata, .local/.internal, ...). A public third-party host (fonts,
+//      analytics, a CDN) is allowed like the page's own site, after step 2: only internal addresses are ever refused;
 //   2. resolves the name ONCE and judges EVERY address it answered (private, loopback, link-local, metadata 169.254/16, CGNAT
 //      100.64/10, multicast, unspecified, IPv4-mapped IPv6, ...), via netguard.cjs;
 //   3. connects to exactly one of those checked addresses (no second lookup, so DNS rebinding has nothing to change).
@@ -19,7 +19,7 @@
 // A page the user named on localhost or a private network is not proxied (see isPublicTarget): they asked to test it.
 
 const http = require('http');
-const { normHost, lookupAll, isPublicTarget, decide, dialChecked } = require('./egressjudge.cjs');
+const { lookupAll, isPublicTarget, decide, dialChecked } = require('./egressjudge.cjs');
 
 const IDLE_MS = 120000;
 
@@ -28,11 +28,12 @@ function splitAuthority(a) {
   return { host: u.hostname, port: Number(u.port) || 80 };
 }
 
-// Start the proxy. opts: { target (URL the user named), externalLinks, lookup, dial }. Resolves to
+// Start the proxy. opts: { target (URL the user named), lookup, dial }. Resolves to
 // { port, url, launchArgs, refusals, take(), close() }. Rejects when it cannot listen (the caller must fail the check).
 async function startEgressProxy(opts) {
   const o = opts || {};
-  const policy = { targetHost: normHost(new URL(o.target).hostname), externalLinks: !!o.externalLinks, lookup: o.lookup || lookupAll };
+  new URL(o.target); // the page the user named must be a URL (throws otherwise: fail closed)
+  const policy = { lookup: o.lookup || lookupAll };
   const refusals = [];
   const sockets = new Set();
   const track = (s) => { sockets.add(s); s.on('close', () => sockets.delete(s)); s.setTimeout(IDLE_MS, () => s.destroy()); s.on('error', () => s.destroy()); return s; };

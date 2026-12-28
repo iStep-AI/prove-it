@@ -24,7 +24,10 @@ import time
 import urllib.parse
 import uuid
 
-VERSION = "0.1.15"
+VERSION = "0.1.16"
+REPORT_MARKER = "<!-- prove-it report -->"  # first line of every PROOF.md: the only thing that lets a later run replace the file
+JSON_GENERATOR = "prove-it"
+JSON_SCHEMA_VERSION = 1
 DEFAULT_MAX_AGE_MIN = 60
 MAX_AGE_LIMIT_MIN = 24 * 60
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -1192,6 +1195,7 @@ def render_markdown(report: dict, out_dir: str) -> str:
 
     def a(text):
         L.append(clean(text))
+    L.append(REPORT_MARKER)
     a(f"# PROOF: {report['overall']}")
     a("")
     a(f"Generated {report['generated']} by prove-it {VERSION}." + (f" Code at commit {report['git']}." if report.get("git") else ""))
@@ -1258,6 +1262,14 @@ def render_markdown(report: dict, out_dir: str) -> str:
             for msg, labels in grouped.items():
                 who = "all devices" if len(labels) == len(e["devices"]) and len(labels) > 1 else ", ".join(labels)
                 a(f"- {tag} ({who}): {msg}")
+        hosts_by = {}
+        for d in e["devices"]:
+            hs = tuple(str(h) for h in (d.get("thirdPartyHosts") or [])[:20])
+            if hs:
+                hosts_by.setdefault(hs, []).append(d.get("label", d["id"]))
+        for hs, labels in hosts_by.items():
+            who = "all devices" if len(labels) == len(e["devices"]) and len(labels) > 1 else ", ".join(labels)
+            a(f"- info ({who}): the page also asked for files from {len(hs)} other site(s): {', '.join(hs)}. Any address they resolved to was checked (public ones only are allowed); this is information, not a failure.")
         a("")
         shots = [d for d in e["devices"] if d.get("screenshot")]
         if shots:
@@ -1354,19 +1366,34 @@ def assign_ids(evidence: list):
 
 
 def refuse_foreign_overwrite(path: str, kind: str):
-    """--out / --json may only replace a file that a previous prove-it run wrote (or an empty one), never any other file."""
+    """--out / --json may only replace an empty file or a file that carries a prove-it marker, never any other file.
+    Report: the first line is exactly `<!-- prove-it report -->`. JSON: an object with "generator": "prove-it" and a "schemaVersion".
+    A file that merely looks like a report (starts with `# PROOF:`, or is JSON that contains "overall") is NOT enough."""
     if not os.path.lexists(path):
         return
     if os.path.isdir(path):
         raise ProofError(f"refusing to write {path}: it is a folder")
     try:
         with open(path, "rb") as f:
-            head = f.read(4096).decode("utf-8", "replace")
+            raw = f.read(8 * 1024 * 1024 + 1)
     except OSError as e:
         raise ProofError(f"cannot read {path} to check that it is a prove-it {kind}: {e}")
-    ok = head.startswith("# PROOF:") if kind == "report" else (head.lstrip().startswith("{") and '"overall"' in head)
-    if head.strip() and not ok:
-        raise ProofError(f"refusing to overwrite {path}: it exists and is not a prove-it {kind}. Choose another --{'out' if kind == 'report' else 'json'} path")
+    if not raw.strip():
+        return  # an empty file holds nothing to lose
+    ok = False
+    if kind == "report":
+        first = raw.decode("utf-8", "replace").split("\n", 1)[0].rstrip("\r")
+        ok = first == REPORT_MARKER
+    elif len(raw) <= 8 * 1024 * 1024:
+        try:
+            doc = json.loads(raw.decode("utf-8"))
+            ok = isinstance(doc, dict) and doc.get("generator") == JSON_GENERATOR and "schemaVersion" in doc
+        except ValueError:
+            ok = False
+    if not ok:
+        raise ProofError(f"refusing to overwrite {path}: it exists and does not carry the prove-it marker of a {kind} "
+                         f"({'a first line of ' + REPORT_MARKER if kind == 'report' else 'a generator of prove-it and a schemaVersion'}). "
+                         f"Choose another --{'out' if kind == 'report' else 'json'} path")
 
 
 def node_name_ok(name: str) -> bool:
@@ -1468,7 +1495,7 @@ def main(argv=None) -> int:
         f.write(md)
     if args.json:
         with open(args.json, "w", encoding="utf-8") as f:
-            json.dump({k: v for k, v in report.items()}, f, indent=2, default=str)
+            json.dump({"generator": JSON_GENERATOR, "schemaVersion": JSON_SCHEMA_VERSION, **report}, f, indent=2, default=str)
     for c in claims:
         print(f"{c['verdict']:<12} {clean(c['claim'])}  [{', '.join(c['evidence']) or 'no evidence'}]")
     for r in invalid:

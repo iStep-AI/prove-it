@@ -5,7 +5,7 @@
 //     (public on the first question, 127.0.0.1 on every later one: a DNS rebinding attempt);
 //   * dial: a connection the proxy decided to make to a public address is sent to 127.0.0.1 (the test server), and is recorded.
 //     A connection that was refused never reaches dial, so the list of dials proves what the proxy was willing to connect to.
-// usage: node egress_harness.cjs '<json: {scenarios:[{name,url,headers?,externalLinks?,exempt?}]}>'
+// usage: node egress_harness.cjs '<json: {scenarios:[{name,url,headers?,exempt?}]}>'
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -16,7 +16,7 @@ const { parseArgs } = require(path.join(scripts, 'lib', 'args.cjs'));
 const pw = require(process.env.PLAYWRIGHT_PATH || 'playwright');
 
 const ANSWERS = {
-  'public-site.example.test': ['93.184.216.34'], 'other-site.example.test': ['93.184.216.35'],
+  'public-site.example.test': ['93.184.216.34'], 'other-site.example.test': ['93.184.216.35'], 'www.other-site.example.test': ['93.184.216.35'],
   'rebind.example.test': ['127.0.0.1'], 'v6.example.test': ['::1'], 'mapped.example.test': ['::ffff:127.0.0.1'],
 };
 
@@ -37,7 +37,7 @@ const ANSWERS = {
     let egress = null; let browser;
     if (sc.exempt) browser = await pw.chromium.launch(); // a page named on a local address is not proxied (see the control)
     else {
-      egress = await startEgressProxy({ target: sc.url, externalLinks: !!sc.externalLinks, lookup, dial: (a, p) => { dials.push([a, p]); return { host: '127.0.0.1', port: p }; } });
+      egress = await startEgressProxy({ target: sc.url, lookup, dial: (a, p) => { dials.push([a, p]); return { host: '127.0.0.1', port: p }; } });
       browser = await pw.chromium.launch({ args: egress.launchArgs });
       opts._egress = egress; opts._lookup = lookup;
     }
