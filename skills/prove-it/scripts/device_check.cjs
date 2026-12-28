@@ -8,7 +8,7 @@
 const fs = require('fs');
 const path = require('path');
 
-const VERSION = '0.1.5';
+const VERSION = '0.1.6';
 const PLAYWRIGHT_VERSION = '1.62.1';
 const INSTALL_HELP =
   'Playwright is not installed.\n' +
@@ -21,10 +21,14 @@ Usage:
   node device_check.cjs <url> [options]
 
 Options:
-  --header k:v        Send a request header (repeatable), for example an auth or preview-bypass header. It is sent
-                      only on requests to the origin of <url>, never to other sites the page loads from. Headers
-                      can also come from the PROVEIT_HEADERS env var (JSON object); proof.py uses that so values
-                      stay out of the process list.
+  --header-env NAME   Send a request header whose value is read from the environment variable NAME, which the user
+                      sets in their own shell (repeatable). NAME holds "header-name:value", or write
+                      "Header-Name=NAME" when NAME holds only the value. Use this for secrets: the value never
+                      appears in a command. Sent only to the origin of <url>.
+  --header k:v        Send a request header (repeatable). Only for non-secret values: the value would be in the
+                      command line. Sent only on requests to the origin of <url>, never to other sites the page
+                      loads from. Headers can also come from the PROVEIT_HEADERS env var (JSON object); proof.py
+                      uses that so values stay out of the process list.
   --out DIR           Output folder (default: ./proof/device-check)
   --devices LIST      Comma list. Default: all. Choices: ${'${IDS}'}
   --expect-text TEXT  Text that must appear on the page (repeatable). Missing text on any device = FAIL.
@@ -68,6 +72,7 @@ function parseArgs(argv) {
     if (a === '--help' || a === '-h') { o.help = true; }
     else if (a === '--version') { o.version = true; }
     else if (a === '--header') { const v = need(i++, a); const k = v.indexOf(':'); if (k < 1) throw new Error('--header must look like name:value'); o.headers[v.slice(0, k).trim()] = v.slice(k + 1).trim(); }
+    else if (a === '--header-env') { const [k, v] = headerFromEnv(need(i++, a)); o.headers[k] = v; }
     else if (a === '--out') { o.out = need(i++, a); }
     else if (a === '--devices') { o.devices = need(i++, a).split(',').map((s) => s.trim()).filter(Boolean); }
     else if (a === '--expect-text') { o.expect.push(need(i++, a)); }
@@ -91,6 +96,27 @@ function parseArgs(argv) {
   for (const d of o.devices) if (!DEVICE_DEFS[d]) throw new Error(`unknown device "${d}". Choices: ${DEVICE_IDS.join(', ')}`);
   for (const [n, v] of [['--max-links', o.maxLinks], ['--wait', o.wait], ['--timeout', o.timeout]]) if (!Number.isFinite(v) || v < 0) throw new Error(`${n} must be a non-negative number`);
   return o;
+}
+
+// --header-env NAME: the user sets an environment variable; the value is read here and never appears in a command.
+//   NAME              the variable holds the whole header as name:value
+//   Header-Name=NAME  the variable holds only the value
+// Errors name the variable, never its value.
+function headerFromEnv(spec, env) {
+  env = env || process.env;
+  const eq = spec.lastIndexOf('=');
+  const header = eq >= 0 ? spec.slice(0, eq).trim() : null;
+  const name = (eq >= 0 ? spec.slice(eq + 1) : spec).trim();
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) throw new Error('--header-env needs an environment variable NAME (letters, digits, underscore)');
+  const raw = env[name];
+  if (!raw || !raw.trim()) throw new Error(`--header-env ${name}: the environment variable ${name} is not set (or is empty). Ask the user to set it in their own shell.`);
+  if (header === null) {
+    const k = raw.indexOf(':');
+    if (k < 1) throw new Error(`--header-env ${name}: the variable must hold name:value (or use --header-env Header-Name=${name} when it holds only the value)`);
+    return [raw.slice(0, k).trim(), raw.slice(k + 1).trim()];
+  }
+  if (!header || header.includes(':')) throw new Error("--header-env Header-Name=ENVVAR needs a plain header name before the '='");
+  return [header, raw.trim()];
 }
 
 // Headers go to the target's origin only. Returns the headers to add for this request URL, or null.
@@ -511,4 +537,4 @@ if (require.main === module) {
   main().then((c) => process.exit(c), (e) => { console.error('device_check crashed: ' + (e && e.stack ? e.stack : e)); process.exit(2); });
 }
 
-module.exports = { parseArgs, judge, DEVICE_DEFS, headersFor, envHeaders, withoutHeaders, isLocalHost };
+module.exports = { parseArgs, judge, DEVICE_DEFS, headersFor, envHeaders, headerFromEnv, withoutHeaders, isLocalHost };

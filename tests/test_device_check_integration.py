@@ -47,7 +47,7 @@ class CliWithoutBrowser(unittest.TestCase):
         r = self.run_cli("--help")
         self.assertEqual(r.returncode, 0)
         self.assertIn("--expect-text", r.stdout)
-        self.assertEqual(self.run_cli("--version").stdout.strip(), "0.1.5")
+        self.assertEqual(self.run_cli("--version").stdout.strip(), "0.1.6")
 
     def test_usage_errors_exit_2(self):
         self.assertEqual(self.run_cli().returncode, 2)
@@ -135,6 +135,36 @@ class HeaderOriginIntegration(unittest.TestCase):
             for s in servers:
                 s.shutdown()
                 s.server_close()
+            shutil.rmtree(out, ignore_errors=True)
+
+
+@unittest.skipUnless(playwright_ready(), "Playwright + Chromium not available (npm i -D playwright@1.62.1 && npx playwright@1.62.1 install chromium)")
+class HeaderEnvIntegration(unittest.TestCase):
+    def test_proof_py_header_env_reaches_page_and_stays_out_of_report(self):
+        h = type("H", (_Recorder,), {"seen": []})
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), h)
+        srv.other_port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        out = tempfile.mkdtemp(prefix="prove-it-henv-")
+        proof_py = os.path.join(SCRIPTS, "proof.py")
+        try:
+            secret = "envtok-9f3a"
+            url = "http://127.0.0.1:%d/main" % srv.server_address[1]
+            r = subprocess.run([sys.executable, proof_py, "--url", url, "--header-env", "X-Bypass=PROVEIT_TEST_AUTH",
+                                "--devices", "desktop", "--claim", "[devices] the page fits", "--out", os.path.join(out, "PROOF.md")],
+                               capture_output=True, text=True, timeout=180,
+                               env={**os.environ, "PROVEIT_TEST_AUTH": secret})
+            self.assertIn(r.returncode, (0, 1, 3), r.stdout + r.stderr)
+            self.assertTrue(h.seen and all(hd.get("x-bypass") == secret for _, hd in h.seen), h.seen)
+            for root, _, files in os.walk(out):
+                for f in files:
+                    if f.endswith((".md", ".json")):
+                        with open(os.path.join(root, f), errors="replace") as fh:
+                            self.assertNotIn(secret, fh.read(), f)
+            self.assertNotIn(secret, r.stdout + r.stderr)
+        finally:
+            srv.shutdown()
+            srv.server_close()
             shutil.rmtree(out, ignore_errors=True)
 
 
@@ -315,6 +345,35 @@ class PostRedirectHeaderIntegration(unittest.TestCase):
             main.shutdown()
             other.shutdown()
             shutil.rmtree(out, ignore_errors=True)
+
+
+@unittest.skipUnless(NODE, "node not available")
+class HeaderEnvCli(unittest.TestCase):
+    def run_cli(self, *args, env=None):
+        e = {k: v for k, v in os.environ.items() if k != "PROVEIT_TEST_AUTH"}
+        e.update(env or {})
+        return subprocess.run([NODE, DEVICE_CHECK, *args], capture_output=True, text=True, timeout=30, env=e)
+
+    def helper(self, spec, env):
+        code = ("const d=require(process.argv[1]);"
+                "try{console.log(JSON.stringify(d.headerFromEnv(process.argv[2])))}catch(e){console.log('ERR '+e.message)}")
+        r = subprocess.run([NODE, "-e", code, DEVICE_CHECK, spec], capture_output=True, text=True, timeout=30,
+                           env={**os.environ, **env})
+        return r.stdout.strip()
+
+    def test_full_header_and_value_only_forms(self):
+        self.assertEqual(json.loads(self.helper("PROVEIT_TEST_AUTH", {"PROVEIT_TEST_AUTH": "x-bypass: s3cret"})), ["x-bypass", "s3cret"])
+        self.assertEqual(json.loads(self.helper("X-Bypass=PROVEIT_TEST_AUTH", {"PROVEIT_TEST_AUTH": "s3cret"})), ["X-Bypass", "s3cret"])
+
+    def test_unset_variable_exits_2_and_names_it(self):
+        r = self.run_cli("http://127.0.0.1:9/", "--header-env", "PROVEIT_TEST_AUTH")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("PROVEIT_TEST_AUTH", r.stderr)
+
+    def test_bad_value_error_does_not_leak_it(self):
+        r = self.run_cli("http://127.0.0.1:9/", "--header-env", "PROVEIT_TEST_AUTH", env={"PROVEIT_TEST_AUTH": "s3cret-without-colon"})
+        self.assertEqual(r.returncode, 2)
+        self.assertNotIn("s3cret", r.stderr + r.stdout)
 
 
 class HeaderHelperTests(unittest.TestCase):

@@ -369,6 +369,59 @@ class HeaderHandoffTests(unittest.TestCase):
         self.assertEqual(json.loads(seen["env"]["PROVEIT_HEADERS"]), {"x-bypass": "s3cret-value"})
 
 
+class HeaderEnvTests(unittest.TestCase):
+    """--header-env: the secret comes from an env var the user set; only the NAME is in the command."""
+
+    def test_full_header_in_variable(self):
+        self.assertEqual(proof.resolve_header_env("PREVIEW_AUTH", {"PREVIEW_AUTH": "x-bypass: s3cret"}), ("x-bypass", "s3cret"))
+
+    def test_value_only_in_variable(self):
+        self.assertEqual(proof.resolve_header_env("X-Bypass=TOK", {"TOK": "s3cret"}), ("X-Bypass", "s3cret"))
+
+    def test_missing_or_bad_variable_errors_without_leaking_value(self):
+        with self.assertRaises(proof.ProofError) as cm:
+            proof.resolve_header_env("NOPE", {})
+        self.assertIn("NOPE", str(cm.exception))
+        with self.assertRaises(proof.ProofError) as cm:
+            proof.resolve_header_env("TOK", {"TOK": "s3cret-no-colon"})
+        self.assertNotIn("s3cret", str(cm.exception))
+        with self.assertRaises(proof.ProofError):
+            proof.resolve_header_env("not a name; rm", {})
+
+    def test_parser_collects_header_env_per_url(self):
+        ns = proof.build_parser().parse_args(["--url", "https://a.test", "--header-env", "PREVIEW_AUTH"])
+        self.assertEqual(ns.urls[0]["header_envs"], ["PREVIEW_AUTH"])
+
+    def test_header_env_value_goes_by_env_not_argv(self):
+        seen = {}
+
+        def fake_run(cmd, **kw):
+            seen["cmd"], seen["env"] = cmd, kw.get("env", {})
+            raise RuntimeError("stop")
+
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.dict(proof.os.environ, {"PREVIEW_AUTH": "x-bypass: env-s3cret"}), \
+                mock.patch.object(proof.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(proof.os.path, "isfile", return_value=True):
+            try:
+                proof.run_device_check({"url": "https://a.test", "headers": [], "header_envs": ["PREVIEW_AUTH"], "expect": []},
+                                       d, "device_check.cjs", "node")
+            except RuntimeError:
+                pass
+        self.assertNotIn("env-s3cret", " ".join(seen["cmd"]))
+        self.assertNotIn("PREVIEW_AUTH", " ".join(seen["cmd"]))
+        self.assertEqual(json.loads(seen["env"]["PROVEIT_HEADERS"]), {"x-bypass": "env-s3cret"})
+
+    def test_unset_variable_is_reported_as_error(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(proof.os.environ, {}, clear=False), \
+                mock.patch.object(proof.os.path, "isfile", return_value=True):
+            proof.os.environ.pop("PROVEIT_TEST_UNSET", None)
+            ev, err = proof.run_device_check({"url": "https://a.test", "headers": [], "header_envs": ["PROVEIT_TEST_UNSET"], "expect": []},
+                                             d, "device_check.cjs", "node")
+        self.assertEqual(ev, [])
+        self.assertIn("PROVEIT_TEST_UNSET", err)
+
+
 class CliTests(unittest.TestCase):
     def run_main(self, argv):
         out, err = io.StringIO(), io.StringIO()

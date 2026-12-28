@@ -22,7 +22,7 @@ import sys
 import time
 import uuid
 
-VERSION = "0.1.5"
+VERSION = "0.1.6"
 DEFAULT_MAX_AGE_MIN = 60
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_DEVICE_SCRIPT = os.path.join(HERE, "device_check.cjs")
@@ -72,6 +72,36 @@ class ProofError(Exception):
 
 def redact(text: str) -> str:
     return _SECRET_RE.sub("[redacted]", text)
+
+
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def resolve_header_env(spec: str, environ=None):
+    """Read a request header from an environment variable the USER set, so the secret never passes through the agent.
+
+    `ENVVAR`              the variable holds the whole header as `name:value`.
+    `Header-Name=ENVVAR`  the variable holds only the value.
+    Errors name the variable, never its value."""
+    environ = os.environ if environ is None else environ
+    header, sep, var = spec.rpartition("=")
+    if not sep:
+        header, var = None, spec
+    var = var.strip()
+    if not _ENV_NAME_RE.match(var):
+        raise ProofError("--header-env needs an environment variable NAME (letters, digits, underscore), e.g. --header-env PREVIEW_AUTH")
+    raw = environ.get(var)
+    if not raw or not raw.strip():
+        raise ProofError(f"--header-env {var}: the environment variable {var} is not set (or is empty). Ask the user to set it in their own shell, then run again.")
+    if header is None:
+        name, colon, value = raw.partition(":")
+        if not colon or not name.strip():
+            raise ProofError(f"--header-env {var}: the variable must hold name:value (or use --header-env Header-Name={var} when it holds only the value)")
+    else:
+        name, value = header.strip(), raw
+        if not name or ":" in name:
+            raise ProofError("--header-env Header-Name=ENVVAR needs a plain header name before the '='")
+    return name.strip(), value.strip()
 
 
 # ---------------------------------------------------------------- tests
@@ -312,6 +342,12 @@ def run_device_check(spec: dict, out_dir: str, script: str, node: str, devices=N
         if not sep or not name.strip():
             return [], "--header must look like name:value"
         hdrs[name.strip()] = value.strip()
+    for spec_env in spec.get("header_envs", []):
+        try:
+            k, v = resolve_header_env(spec_env)
+        except ProofError as e:
+            return [], str(e)
+        hdrs[k] = v
     env = child_env()
     if hdrs:
         env["PROVEIT_HEADERS"] = json.dumps(hdrs)
@@ -622,7 +658,7 @@ class _UrlAction(argparse.Action):
     def __call__(self, parser, ns, value, option_string=None):
         if ns.urls is None:
             ns.urls = []
-        ns.urls.append({"url": value, "headers": [], "expect": []})
+        ns.urls.append({"url": value, "headers": [], "header_envs": [], "expect": []})
 
 
 class _PerUrl(argparse.Action):
@@ -645,7 +681,8 @@ def build_parser():
     p.add_argument("--shell", action="store_true", help="run --test commands through the shell (pipes, &&, VAR=x). Default: one plain command, no shell")
     p.add_argument("--url", action=_UrlAction, dest="urls", default=None, metavar="URL", help="page to open on all devices (repeatable)")
     p.add_argument("--expect-text", action=_PerUrl, dest="expect", metavar="TEXT", help="text that must be on the preceding --url")
-    p.add_argument("--header", action=_PerUrl, dest="headers", metavar="K:V", help="request header for the preceding --url")
+    p.add_argument("--header-env", action=_PerUrl, dest="header_envs", metavar="NAME", help="request header for the preceding --url, read from the environment variable NAME that the user set (holds `name:value`), or `Header-Name=NAME` (holds only the value). Use this for secrets: the value never appears in a command")
+    p.add_argument("--header", action=_PerUrl, dest="headers", metavar="K:V", help="request header for the preceding --url. Not for secrets (the value would sit in the command line): use --header-env")
     p.add_argument("--results", action="append", default=[], metavar="FILE", help="use a recent device_check results.json instead of running one. Refused if older than --max-age, for another page than the target, or taken at another commit")
     p.add_argument("--target-url", action="append", default=[], metavar="URL", help="the page a --results file must be about (repeatable; each --url also counts)")
     p.add_argument("--max-age", type=int, default=DEFAULT_MAX_AGE_MIN, metavar="MIN", help=f"oldest accepted --results, in minutes (default {DEFAULT_MAX_AGE_MIN})")

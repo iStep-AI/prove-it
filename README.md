@@ -104,12 +104,12 @@ Exit codes (`proof.py`): `0` all verified, `1` something failed, `3` something s
 
 ## Privacy
 
-Everything runs on your machine. Tests run as you typed them (one command, no shell unless you pass `--shell`). `device_check` opens only the URLs you give it (plus, with `--links`, the same-origin links it finds there; add `--external-links` and it also sends a plain GET to links on other sites), in a local headless Chromium. Nothing is sent to iStep or any third party. A `--header` value (for a protected preview) is sent only to the origin of the URL you gave, never to other sites the page loads from or links to, including after redirects. `proof.py` hands header values to `device_check` through the `PROVEIT_HEADERS` environment variable, not the command line, so they do not show up in the process list. Test output in PROOF.md has obvious tokens and secrets redacted, but read it before pasting it publicly.
+Everything runs on your machine. Tests run as you typed them (one command, no shell unless you pass `--shell`). `device_check` opens only the URLs you give it (plus, with `--links`, the same-origin links it finds there; add `--external-links` and it also sends a plain GET to links on other sites), in a local headless Chromium. Nothing is sent to iStep or any third party. A header for a protected preview (`--header-env NAME`, read from an environment variable you set) is sent only to the origin of the URL you gave, never to other sites the page loads from or links to, including after redirects. `proof.py` hands header values to `device_check` through the `PROVEIT_HEADERS` environment variable, not the command line, so they do not show up in the process list. Test output in PROOF.md has obvious tokens and secrets redacted, but read it before pasting it publicly.
 
 ## Honest limits
 
 - Chromium emulation, not real iOS Safari or Android Chrome.
-- Loads pages; it does not log in or click through flows. The skill tells the agent to click the thing it changed with a browser tool. Use `--header` for token-protected previews.
+- Loads pages; it does not log in or click through flows. The skill tells the agent to click the thing it changed with a browser tool. Use `--header-env NAME` for token-protected previews (you set the variable; the secret never goes through the agent).
 - It measures layout and errors. It cannot judge whether a design looks good: the agent has to look at the screenshots, and `--saw` records what it saw.
 - Windows is best effort (untested).
 - Tap target and cut-off detection are heuristics; `--strict` makes small taps fail.
