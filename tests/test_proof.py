@@ -369,6 +369,62 @@ class HeaderHandoffTests(unittest.TestCase):
         self.assertEqual(json.loads(seen["env"]["PROVEIT_HEADERS"]), {"x-bypass": "s3cret-value"})
 
 
+SECRET_HEADER_NAMES = ["Authorization", "authorization", "AUTHORIZATION", "Proxy-Authorization", "Cookie", "X-Api-Key",
+                       "x-api-key", "X-Auth-Token", "X-Access-Token", "X-Client-Secret", "Api-Key", "apikey", "X-Custom-Auth",
+                       "Private-Key", "X-Token"]
+PLAIN_HEADER_NAMES = ["x-bypass", "Accept-Language", "X-Preview-Branch", "User-Agent", "X-Request-Id"]
+
+
+class SecretHeaderRejectTests(unittest.TestCase):
+    def test_classifier(self):
+        for n in SECRET_HEADER_NAMES:
+            self.assertTrue(proof.secret_like_header(n), n)
+        for n in PLAIN_HEADER_NAMES:
+            self.assertFalse(proof.secret_like_header(n), n)
+
+    def test_header_flag_rejected_at_parse_time_with_pointer_to_header_env(self):
+        for n in SECRET_HEADER_NAMES:
+            with self.subTest(n), mock.patch("sys.stderr", new_callable=io.StringIO) as err, self.assertRaises(SystemExit) as cm:
+                proof.build_parser().parse_args(["--url", "https://a.test", "--header", f"{n}: s3cret-value"])
+            self.assertEqual(cm.exception.code, 2)
+            self.assertIn("--header-env", err.getvalue())
+            self.assertNotIn("s3cret-value", err.getvalue())
+
+    def test_plain_header_still_accepted(self):
+        for n in PLAIN_HEADER_NAMES:
+            ns = proof.build_parser().parse_args(["--url", "https://a.test", "--header", f"{n}: v"])
+            self.assertEqual(ns.urls[0]["headers"], [f"{n}: v"])
+
+    def test_run_device_check_also_refuses_and_runs_nothing(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(proof.subprocess, "run") as run, \
+                mock.patch.object(proof.os.path, "isfile", return_value=True):
+            ev, err = proof.run_device_check({"url": "https://a.test", "headers": ["Authorization: Bearer s3cret-value"],
+                                              "expect": []}, d, "device_check.cjs", "node")
+        self.assertEqual(ev, [])
+        self.assertIn("--header-env", err)
+        self.assertNotIn("s3cret-value", err)
+        run.assert_not_called()
+
+    def test_header_env_may_still_carry_a_credential_header(self):
+        spec = {"url": "https://a.test", "headers": [], "header_envs": ["Authorization=PREVIEW_TOKEN"], "expect": []}
+        seen = {}
+
+        def fake_run(cmd, **kw):
+            seen["cmd"], seen["env"] = cmd, kw.get("env", {})
+            raise RuntimeError("stop")
+
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(proof.os.environ, {"PREVIEW_TOKEN": "Bearer s3cret-value"}), \
+                mock.patch.object(proof.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(proof.os.path, "isfile", return_value=True):
+            try:
+                proof.run_device_check(spec, d, "device_check.cjs", "node")
+            except RuntimeError:
+                pass
+        self.assertIn("Authorization=PREVIEW_TOKEN", seen["cmd"])
+        self.assertNotIn("s3cret-value", " ".join(seen["cmd"]))
+        self.assertEqual(seen["env"]["PREVIEW_TOKEN"], "Bearer s3cret-value")
+
+
 class HeaderEnvTests(unittest.TestCase):
     """--header-env: the secret comes from an env var the user set; only the NAME is in the command."""
 
@@ -408,9 +464,13 @@ class HeaderEnvTests(unittest.TestCase):
                                        d, "device_check.cjs", "node")
             except RuntimeError:
                 pass
+        # The value never enters argv. node gets only the variable NAME (--header-env) and reads the value from its own
+        # environment, so credential headers never travel through PROVEIT_HEADERS (which now refuses them).
         self.assertNotIn("env-s3cret", " ".join(seen["cmd"]))
-        self.assertNotIn("PREVIEW_AUTH", " ".join(seen["cmd"]))
-        self.assertEqual(json.loads(seen["env"]["PROVEIT_HEADERS"]), {"x-bypass": "env-s3cret"})
+        i = seen["cmd"].index("--header-env")
+        self.assertEqual(seen["cmd"][i + 1], "PREVIEW_AUTH")
+        self.assertEqual(seen["env"]["PREVIEW_AUTH"], "x-bypass: env-s3cret")
+        self.assertNotIn("PROVEIT_HEADERS", seen["env"])
 
     def test_unset_variable_is_reported_as_error(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.dict(proof.os.environ, {}, clear=False), \

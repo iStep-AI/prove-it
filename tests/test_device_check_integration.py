@@ -47,7 +47,44 @@ class CliWithoutBrowser(unittest.TestCase):
         r = self.run_cli("--help")
         self.assertEqual(r.returncode, 0)
         self.assertIn("--expect-text", r.stdout)
-        self.assertEqual(self.run_cli("--version").stdout.strip(), "0.1.6")
+        self.assertEqual(self.run_cli("--version").stdout.strip(), "0.1.7")
+
+    def js(self, body, env=None):
+        code = "const d=require(%s);%s" % (json.dumps(DEVICE_CHECK), body)
+        return subprocess.run([NODE, "-e", code], capture_output=True, text=True, timeout=30, env={**os.environ, **(env or {})})
+
+    SECRET_NAMES = ["Authorization", "authorization", "Proxy-Authorization", "Cookie", "X-Api-Key", "X-Auth-Token",
+                    "X-Client-Secret", "Api-Key", "X-Token", "X-CUSTOM-AUTH"]
+
+    def test_header_flag_rejects_credential_names(self):
+        for n in self.SECRET_NAMES:
+            with self.subTest(n):
+                r = subprocess.run([NODE, DEVICE_CHECK, "http://127.0.0.1:9/", "--header", n + ": s3cret-value"],
+                                   capture_output=True, text=True, timeout=30)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn("--header-env", r.stderr)
+                self.assertNotIn("s3cret-value", r.stdout + r.stderr)
+
+    def test_proveit_headers_env_rejects_credential_names(self):
+        for n in self.SECRET_NAMES:
+            with self.subTest(n):
+                r = subprocess.run([NODE, DEVICE_CHECK, "http://127.0.0.1:9/"], capture_output=True, text=True, timeout=30,
+                                   env={**os.environ, "PROVEIT_HEADERS": json.dumps({n: "s3cret-value"})})
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn("--header-env", r.stderr)
+                self.assertIn("PROVEIT_HEADERS", r.stderr)
+                self.assertNotIn("s3cret-value", r.stdout + r.stderr)
+
+    def test_plain_header_names_still_parse(self):
+        r = self.js("console.log(JSON.stringify(d.envHeaders()))", {"PROVEIT_HEADERS": '{"x-bypass":"a","Accept-Language":"en"}'})
+        self.assertEqual(json.loads(r.stdout), {"x-bypass": "a", "Accept-Language": "en"})
+        r = self.js("console.log(JSON.stringify(d.parseArgs(['http://a.test','--header','x-bypass: 1']).headers))")
+        self.assertEqual(json.loads(r.stdout), {"x-bypass": "1"})
+
+    def test_header_env_accepts_credential_names(self):
+        r = self.js("console.log(JSON.stringify(d.parseArgs(['http://a.test','--header-env','Authorization=PT_TOK']).headers))",
+                    {"PT_TOK": "Bearer s3cret-value"})
+        self.assertEqual(json.loads(r.stdout), {"Authorization": "Bearer s3cret-value"})
 
     def test_usage_errors_exit_2(self):
         self.assertEqual(self.run_cli().returncode, 2)

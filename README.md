@@ -109,7 +109,7 @@ Everything runs on your machine. Tests run as you typed them (one command, no sh
 ## Honest limits
 
 - Chromium emulation, not real iOS Safari or Android Chrome.
-- Loads pages; it does not log in or click through flows. The skill tells the agent to click the thing it changed with a browser tool. Use `--header-env NAME` for token-protected previews (you set the variable; the secret never goes through the agent).
+- Loads pages; it does not log in or click through flows. The skill tells the agent to click the thing it changed with a browser tool. Use `--header-env NAME` for token-protected previews (you set the variable; the secret never goes through the agent). `--header` and `PROVEIT_HEADERS` refuse credential-like header names (authorization, cookie, x-api-key, anything with token, secret, key or auth) and point to `--header-env`.
 - It measures layout and errors. It cannot judge whether a design looks good: the agent has to look at the screenshots, and `--saw` records what it saw.
 - Windows is best effort (untested).
 - Tap target and cut-off detection are heuristics; `--strict` makes small taps fail.

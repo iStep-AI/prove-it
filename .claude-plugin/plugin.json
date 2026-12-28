@@ -1,7 +1,7 @@
 {
   "name": "prove-it",
   "displayName": "iStep Prove It",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "description": "Stop your coding agent from saying \"done\" until it shows proof: real test results, the live page on iPhone, iPad, Android and desktop with screenshots, console and link checks, and a PROOF.md that marks every claim VERIFIED, NOT VERIFIED or FAILED. Free, by iStep.",
   "author": {
     "name": "iStep",

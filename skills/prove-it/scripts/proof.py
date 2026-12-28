@@ -22,7 +22,7 @@ import sys
 import time
 import uuid
 
-VERSION = "0.1.6"
+VERSION = "0.1.7"
 DEFAULT_MAX_AGE_MIN = 60
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_DEVICE_SCRIPT = os.path.join(HERE, "device_check.cjs")
@@ -75,6 +75,19 @@ def redact(text: str) -> str:
 
 
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+_SECRET_HEADER_EXACT = {"authorization", "proxy-authorization", "cookie", "x-api-key"}
+_SECRET_HEADER_WORDS = ("token", "secret", "key", "auth")
+
+def secret_like_header(name: str) -> bool:
+    """True for header names that normally carry a credential (case-insensitive)."""
+    n = name.strip().lower()
+    return n in _SECRET_HEADER_EXACT or any(w in n for w in _SECRET_HEADER_WORDS)
+
+def secret_header_message(source: str, name: str) -> str:
+    return (f"{source} {name!r} looks like a credential header, and a value given here would sit in the command line, "
+            f"the process list and the agent's context. Ask the user to set an environment variable in their own shell "
+            f"and use --header-env instead, e.g. --header-env {name}=MY_PREVIEW_TOKEN. The value is not shown here.")
 
 
 def resolve_header_env(spec: str, environ=None):
@@ -336,19 +349,26 @@ def run_device_check(spec: dict, out_dir: str, script: str, node: str, devices=N
     if git[0]:
         cmd += ["--git-sha", git[0]] + (["--git-dirty"] if git[1] else [])
     # Header values go to node through the environment, not argv (argv shows up in `ps`).
+    # Plain --header values (never credentials, see secret_like_header) travel in PROVEIT_HEADERS. Credentials come only
+    # from --header-env: node reads them itself from the variable the user set, so we pass the NAME and keep the
+    # variable in the child's environment.
     hdrs = {}
     for h in spec.get("headers", []):
         name, sep, value = h.partition(":")
         if not sep or not name.strip():
             return [], "--header must look like name:value"
+        if secret_like_header(name):
+            return [], secret_header_message("--header", name.strip())
         hdrs[name.strip()] = value.strip()
+    env = child_env()
     for spec_env in spec.get("header_envs", []):
         try:
-            k, v = resolve_header_env(spec_env)
+            resolve_header_env(spec_env)  # validates the variable now, so errors come from here, not from node
         except ProofError as e:
             return [], str(e)
-        hdrs[k] = v
-    env = child_env()
+        var = spec_env.rpartition("=")[2].strip()
+        env[var] = os.environ[var]
+        cmd += ["--header-env", spec_env]
     if hdrs:
         env["PROVEIT_HEADERS"] = json.dumps(hdrs)
     for t in spec.get("expect", []):
@@ -665,6 +685,10 @@ class _PerUrl(argparse.Action):
     def __call__(self, parser, ns, value, option_string=None):
         if not getattr(ns, "urls", None):
             parser.error(f"{option_string} must come after a --url")
+        if self.dest == "headers":
+            hname = value.partition(":")[0]
+            if value.partition(":")[1] and secret_like_header(hname):
+                parser.error(secret_header_message("--header", hname.strip()))
         ns.urls[-1][self.dest].append(value)
 
 

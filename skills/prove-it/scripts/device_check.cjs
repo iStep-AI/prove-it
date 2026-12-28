@@ -8,7 +8,7 @@
 const fs = require('fs');
 const path = require('path');
 
-const VERSION = '0.1.6';
+const VERSION = '0.1.7';
 const PLAYWRIGHT_VERSION = '1.62.1';
 const INSTALL_HELP =
   'Playwright is not installed.\n' +
@@ -26,9 +26,10 @@ Options:
                       "Header-Name=NAME" when NAME holds only the value. Use this for secrets: the value never
                       appears in a command. Sent only to the origin of <url>.
   --header k:v        Send a request header (repeatable). Only for non-secret values: the value would be in the
-                      command line. Sent only on requests to the origin of <url>, never to other sites the page
-                      loads from. Headers can also come from the PROVEIT_HEADERS env var (JSON object); proof.py
-                      uses that so values stay out of the process list.
+                      command line. Credential-like names (authorization, proxy-authorization, cookie, x-api-key,
+                      anything containing token, secret, key or auth) are refused: use --header-env. Sent only on requests to the origin of <url>, never to other sites the page
+                      loads from. Headers can also come from the PROVEIT_HEADERS env var (JSON object, same name
+                      rule); proof.py uses that for plain --header values so they stay out of the process list.
   --out DIR           Output folder (default: ./proof/device-check)
   --devices LIST      Comma list. Default: all. Choices: ${'${IDS}'}
   --expect-text TEXT  Text that must appear on the page (repeatable). Missing text on any device = FAIL.
@@ -71,7 +72,7 @@ function parseArgs(argv) {
     const a = argv[i];
     if (a === '--help' || a === '-h') { o.help = true; }
     else if (a === '--version') { o.version = true; }
-    else if (a === '--header') { const v = need(i++, a); const k = v.indexOf(':'); if (k < 1) throw new Error('--header must look like name:value'); o.headers[v.slice(0, k).trim()] = v.slice(k + 1).trim(); }
+    else if (a === '--header') { const v = need(i++, a); const k = v.indexOf(':'); if (k < 1) throw new Error('--header must look like name:value'); const hn = v.slice(0, k).trim(); if (isSecretHeader(hn)) throw new Error(secretHeaderMessage('--header', hn)); o.headers[hn] = v.slice(k + 1).trim(); }
     else if (a === '--header-env') { const [k, v] = headerFromEnv(need(i++, a)); o.headers[k] = v; }
     else if (a === '--out') { o.out = need(i++, a); }
     else if (a === '--devices') { o.devices = need(i++, a).split(',').map((s) => s.trim()).filter(Boolean); }
@@ -96,6 +97,18 @@ function parseArgs(argv) {
   for (const d of o.devices) if (!DEVICE_DEFS[d]) throw new Error(`unknown device "${d}". Choices: ${DEVICE_IDS.join(', ')}`);
   for (const [n, v] of [['--max-links', o.maxLinks], ['--wait', o.wait], ['--timeout', o.timeout]]) if (!Number.isFinite(v) || v < 0) throw new Error(`${n} must be a non-negative number`);
   return o;
+}
+
+// Header names that normally carry a credential (case-insensitive). --header and PROVEIT_HEADERS refuse them:
+// the value would sit in a command line or in the agent's context. --header-env is the way in.
+const SECRET_HEADER_EXACT = ['authorization', 'proxy-authorization', 'cookie', 'x-api-key'];
+const SECRET_HEADER_WORDS = ['token', 'secret', 'key', 'auth'];
+function isSecretHeader(name) {
+  const n = String(name).trim().toLowerCase();
+  return SECRET_HEADER_EXACT.includes(n) || SECRET_HEADER_WORDS.some((w) => n.includes(w));
+}
+function secretHeaderMessage(source, name) {
+  return `${source} ${JSON.stringify(String(name).trim())} looks like a credential header, and a value given here would sit in the command line, the process list and the agent's context. Ask the user to set an environment variable in their own shell and use --header-env instead, e.g. --header-env ${String(name).trim()}=MY_PREVIEW_TOKEN. The value is not shown here.`;
 }
 
 // --header-env NAME: the user sets an environment variable; the value is read here and never appears in a command.
@@ -183,7 +196,10 @@ function envHeaders(env) {
   try { parsed = JSON.parse(raw); } catch (e) { throw new Error('PROVEIT_HEADERS must be a JSON object'); }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('PROVEIT_HEADERS must be a JSON object');
   const out = {};
-  for (const [k, v] of Object.entries(parsed)) out[String(k)] = String(v);
+  for (const [k, v] of Object.entries(parsed)) {
+    if (isSecretHeader(k)) throw new Error(secretHeaderMessage('PROVEIT_HEADERS', k));
+    out[String(k)] = String(v);
+  }
   return out;
 }
 

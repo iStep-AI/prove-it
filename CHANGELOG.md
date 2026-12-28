@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.7 (2026-12-28)
+- Security: fixes from the skills.sh Snyk audit (round 2).
+- `--header` and the `PROVEIT_HEADERS` variable now refuse credential-like header names (authorization, proxy-authorization, cookie, x-api-key, and any name containing token, secret, key or auth, case-insensitive). The message points to `--header-env`, and never shows the value.
+- `proof.py` now hands `--header-env` headers to `device_check.cjs` as `--header-env NAME` plus the variable in the child environment (the value still never appears in a command line), instead of through `PROVEIT_HEADERS`, so credential headers keep working through `--header-env` only.
+
 ## 0.1.6 (2026-12-27)
 - Security: fixes from the skills.sh Snyk audit.
 - Secrets: new `--header-env NAME` (proof.py and device_check.cjs) reads an auth header from an environment variable the user set, so the secret never appears in a command or in the agent's context (`NAME` holds `header:value`, or `Header-Name=NAME` when it holds only the value). SKILL.md now tells the agent to use only that, never to ask for a secret in chat (rotate if pasted), and no longer instructs `--header` for secrets (still works, for harmless values).
