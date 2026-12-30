@@ -27,7 +27,7 @@ async function contactSheet(pw, browser, results, dir) {
     const facts = [
       d.status ? `HTTP ${d.status}` : 'no response',
       d.loadMs != null ? `${d.loadMs} ms` : '',
-      `${(d.consoleErrors || []).length + (d.pageErrors || []).length} JS errors`,
+      `${(d.consoleErrors || []).length + (Number(d.consoleErrorsMore) || 0) + (d.pageErrors || []).length + (Number(d.pageErrorsMore) || 0)} JS errors`,
       d.overflow ? (num(d.overflow.px, 0) > 1 ? `overflow +${num(d.overflow.px, 0)}px` : 'no overflow') : '',
       d.tapTargets ? `${num(d.tapTargets.count, 0)} small taps` : '',
     ].filter(Boolean).join(' · ');

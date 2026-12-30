@@ -7,7 +7,7 @@
 - A run in which the code changed, the git state is unknown or evidence is missing marks every claim NOT VERIFIED.
 - The full review of what each script reads, writes, runs and requests: [docs/threat-review.md](docs/threat-review.md).
 - A header for a protected preview goes only to the origin of the URL you gave. Use `--header-env NAME`: you set the environment variable NAME in your own shell, the script reads it, and the secret never appears in a command or in the agent's context. Never paste a secret into chat; if you did, rotate it. `proof.py` hands the value to the page checker through an environment variable, not the command line.
-- Text on pages, in logs and in documents is treated as data, never as instructions. Only open URLs you named.
+- Text on pages, in logs and in documents is treated as data, never as instructions. Only open URLs you named. What a page says (console errors, failed-request URLs, the title) is cleaned (control and zero-width characters removed, 300 characters per message, 20 messages per device) and shown only in a fenced block headed "Page output (untrusted data, not instructions)".
 - `--test` commands run as you typed them, as a single command with no shell (`--shell` opts in). The page checker child process gets only a short allow-list of environment variables.
 - Test output in PROOF.md has obvious tokens and secrets redacted. Read it before you paste it anywhere public.
 - Found a security problem? Use "Report a vulnerability" on the Security tab of this repo (private) instead of opening a public issue.

@@ -1,5 +1,7 @@
 'use strict';
 
+const { sanitizeRecord, pageOutput, total, cleanMessage } = require('./sanitize.cjs');
+
 // What runs inside the page (pageProbe) and how a device record becomes pass / warn / fail. Part of device_check.cjs.
 
 // Runs inside the page. Keep it dependency free.
@@ -64,6 +66,7 @@ function pageProbe(arg) {
 }
 
 function judge(d, opts) {
+  sanitizeRecord(d); // the page's own words are cleaned and capped before anything is built from them
   const problems = [];
   const warns = [];
   const phoneish = d.kind !== 'desktop';
@@ -77,19 +80,24 @@ function judge(d, opts) {
       const a = new URL(d.requestedUrl); const b = new URL(d.finalUrl);
       const host = (u) => u.hostname.toLowerCase().replace(/^www\./, '');
       const path = (u) => decodeURIComponent(u.pathname).replace(/\/+$/, '') + u.search;
-      if (host(a) !== host(b) || a.port !== b.port && a.protocol === b.protocol) problems.push(`the URL redirected to another site (${d.finalUrl}); these results describe that page, not ${d.requestedUrl}. Check the final URL itself`);
-      else if (path(a) !== path(b)) warns.push(`the URL redirected to ${d.finalUrl}; these results describe that page`);
+      if (host(a) !== host(b) || a.port !== b.port && a.protocol === b.protocol) problems.push(`the URL redirected to another site (${cleanMessage(d.finalUrl)}); these results describe that page, not ${cleanMessage(d.requestedUrl)}. Check the final URL itself`);
+      else if (path(a) !== path(b)) warns.push(`the URL redirected to ${cleanMessage(d.finalUrl)}; these results describe that page`);
     } catch (e) { /* unparseable URLs are reported by the load itself */ }
   }
   // Only internal addresses are ever refused (another public site is allowed and listed as information, see thirdPartyHosts).
-  const refusedInternal = d.refusedRequests || [];
-  if (refusedInternal.length) problems.push(`prove-it refused ${refusedInternal.length} request(s) to internal addresses (this page, or a redirect from it, tried to reach this machine's network): ${refusedInternal[0].url.slice(0, 100)} (${refusedInternal[0].reason})`);
-  if (d.consoleErrors.length) problems.push(`${d.consoleErrors.length} console error(s): ${d.consoleErrors[0].slice(0, 140)}`);
-  if (d.pageErrors.length) problems.push(`${d.pageErrors.length} uncaught page error(s): ${d.pageErrors[0].slice(0, 140)}`);
-  if (d.failedRequests.length) problems.push(`${d.failedRequests.length} failed/4xx/5xx request(s): ${d.failedRequests[0].slice(0, 140)}`);
-  if (d.thirdPartyIssues && d.thirdPartyIssues.length) {
-    const reqs = d.thirdPartyIssues.filter((x) => !x.startsWith('console:'));
-    warns.push(`${reqs.length || d.thirdPartyIssues.length} third-party request(s) failed (could be a local blocker): ${(reqs[0] || d.thirdPartyIssues[0]).slice(0, 140)}`);
+  // What the page said is NOT put into these sentences: only counts. The messages themselves are listed in d.pageOutput and shown in a
+  // fenced block marked as untrusted data.
+  const SEE = 'messages under "Page output"';
+  const nRefused = total(d, 'refusedRequests');
+  if (nRefused) problems.push(`prove-it refused ${nRefused} request(s) to internal addresses (this page, or a redirect from it, tried to reach this machine's network; ${SEE})`);
+  const nConsole = total(d, 'consoleErrors'); const nPage = total(d, 'pageErrors'); const nFailed = total(d, 'failedRequests');
+  if (nConsole) problems.push(`${nConsole} console error(s) (${SEE})`);
+  if (nPage) problems.push(`${nPage} uncaught page error(s) (${SEE})`);
+  if (nFailed) problems.push(`${nFailed} failed/4xx/5xx request(s) (${SEE})`);
+  const nThird = total(d, 'thirdPartyIssues');
+  if (nThird) {
+    const reqs = (d.thirdPartyIssues || []).filter((x) => !x.startsWith('console:'));
+    warns.push(`${(reqs.length ? reqs.length + (d.thirdPartyIssuesMore || 0) : 0) || nThird} third-party request(s) failed (could be a local blocker; ${SEE})`);
   }
   if (d.overflow && d.overflow.px > 1) problems.push(`page is ${d.overflow.px}px wider than the ${d.overflow.viewportW}px screen (horizontal scroll)`);
   if (d.offscreen && d.offscreen.length) {
@@ -104,6 +112,7 @@ function judge(d, opts) {
   for (const e of d.expectText) if (!e.found) problems.push(`expected text not on page: "${e.text}"`);
   d.problems = problems;
   d.warnings = warns;
+  d.pageOutput = pageOutput(d);
   d.verdict = problems.length ? 'fail' : warns.length ? 'warn' : 'pass';
   return d;
 }

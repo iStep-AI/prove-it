@@ -8,6 +8,7 @@ const { attachHeaders, headersFor } = require('./headers.cjs');
 const { pageProbe, judge, autoScroll } = require('./probe.cjs');
 const { checkLink } = require('./netguard.cjs');
 const { isPublicTarget } = require('./egressproxy.cjs');
+const { cleanMessage } = require('./sanitize.cjs');
 
 async function checkDevice(pw, browser, id, url, opts) {
   const def = DEVICE_DEFS[id];
@@ -124,9 +125,11 @@ async function checkLinks(pw, browser, url, linkList, opts, probe) {
     // one too, unless you named a local address) is resolved once, judged and connected to like the egress proxy does (see
     // netguard.cjs). The response body is never read.
     const r = await checkLink(l, origin, opts, (t) => headersFor(t, origin, opts.headers), probe);
-    out.results.push({ url: l, status: r.status, error: r.error, ...(r.refused ? { refused: r.refused } : {}) });
-    if (r.refused) out.refused.push({ url: l, reason: r.refused });
-    else if (r.error || r.status >= 400) out.broken.push({ url: l, status: r.status, error: r.error });
+    // The link text came from the page: stored and printed only after cleaning (sanitize.cjs).
+    const shown = cleanMessage(l); const err = r.error ? cleanMessage(r.error) : r.error;
+    out.results.push({ url: shown, status: r.status, error: err, ...(r.refused ? { refused: cleanMessage(r.refused) } : {}) });
+    if (r.refused) out.refused.push({ url: shown, reason: cleanMessage(r.refused) });
+    else if (r.error || r.status >= 400) out.broken.push({ url: shown, status: r.status, error: err });
   }
   return out;
 }

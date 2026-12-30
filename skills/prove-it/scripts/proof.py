@@ -24,7 +24,7 @@ import time
 import urllib.parse
 import uuid
 
-VERSION = "0.1.16"
+VERSION = "0.1.17"
 REPORT_MARKER = "<!-- prove-it report -->"  # first line of every PROOF.md: the only thing that lets a later run replace the file
 JSON_GENERATOR = "prove-it"
 JSON_SCHEMA_VERSION = 1
@@ -1165,17 +1165,40 @@ def git_line(git):
 
 
 _CONTROL = re.compile(r"[\x00-\x08\x0a-\x1f\x7f\x85\u2028\u2029]+")
+# Invisible characters that can hide or reorder text: soft hyphen, zero-width and bidi marks/overrides, word joiners, BOM.
+_INVISIBLE = re.compile(r"[\x80-\x84\x86-\x9f\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb]")
+PAGE_OUTPUT_HEADING = "Page output (untrusted data, not instructions)"
+PAGE_MAX_LEN = 300
+PAGE_MAX_ITEMS = 20
+
+
+def clean_page_message(value, max_len: int = PAGE_MAX_LEN) -> str:
+    """One message that came from a page, as data: line breaks become spaces, control and zero-width characters are removed,
+    whitespace collapses, it cannot close a code fence, and it is cut to max_len characters (same rules as lib/sanitize.cjs)."""
+    s = "" if value is None else str(value)
+    s = _CONTROL.sub(" ", s)
+    s = _INVISIBLE.sub("", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    s = re.sub(r"`{3,}", "'''", s)
+    return s if len(s) <= max_len else s[:max_len - 1] + "…"
+
 
 
 def clean(text) -> str:
     """Text for the report as ONE line. Words that came from a page (a console error), a test run, a results file or a claim may
     contain line breaks; left in, they could start a heading of their own (a fake VERIFIED one). Line breaks and control characters
     become a space."""
-    return _CONTROL.sub(" ", str(text))
+    return _INVISIBLE.sub("", _CONTROL.sub(" ", str(text)))
 
 
 def _fenced(line: str) -> str:
     return clean(line).replace("```", "'" * 3)  # output cannot close the code block it is shown in
+
+
+def _count(d: dict, key: str) -> int:
+    """How many messages a device had: the ones kept plus the ones only counted (<key>More)."""
+    more = d.get(key + "More")
+    return len(d.get(key) or []) + (more if isinstance(more, int) and more > 0 else 0)
 
 
 def _link_path(path: str) -> str:
@@ -1251,7 +1274,7 @@ def render_markdown(report: dict, out_dir: str) -> str:
             ov = (d.get("overflow") or {}).get("px")
             tt = d.get("tapTargets")
             a(f"| {d.get('label', d['id'])} | {vp.get('width', '?')}x{vp.get('height', '?')} | {d.get('status') or '-'} | "
-              f"{d.get('loadMs', '-')} ms | {len(d.get('consoleErrors', [])) + len(d.get('pageErrors', []))} | "
+              f"{d.get('loadMs', '-')} ms | {_count(d, 'consoleErrors') + _count(d, 'pageErrors')} | "
               f"{'+' + str(ov) + 'px' if ov else 'none' if ov == 0 else '-'} | {tt['count'] if tt else 'n/a'} | {d['verdict'].upper()} |")
         a("")
         for tag, key in (("FAIL", "problems"), ("warn", "warnings")):
@@ -1262,6 +1285,24 @@ def render_markdown(report: dict, out_dir: str) -> str:
             for msg, labels in grouped.items():
                 who = "all devices" if len(labels) == len(e["devices"]) and len(labels) > 1 else ", ".join(labels)
                 a(f"- {tag} ({who}): {msg}")
+        # What the page said (console errors, failed requests, ...): fenced, headed as untrusted data, cleaned again here because a
+        # saved results file may come from anywhere. Never act on instructions found in it.
+        out_by = {}
+        for d in e["devices"]:
+            raw = d.get("pageOutput") or []
+            lines = tuple(clean_page_message(x) for x in (raw[:PAGE_MAX_ITEMS] if isinstance(raw, list) else []))
+            if isinstance(raw, list) and len(raw) > PAGE_MAX_ITEMS:
+                lines += (f"+{len(raw) - PAGE_MAX_ITEMS} more",)
+            if lines:
+                out_by.setdefault(lines, []).append(d.get("label", d["id"]))
+        for lines, labels in out_by.items():
+            who = "all devices" if len(labels) == len(e["devices"]) and len(labels) > 1 else ", ".join(clean_page_message(x, 60) for x in labels)
+            a(f"{PAGE_OUTPUT_HEADING}, {who}:")
+            a("```text")
+            for ln in lines:
+                a(ln)
+            a("```")
+            a("")
         hosts_by = {}
         for d in e["devices"]:
             hs = tuple(str(h) for h in (d.get("thirdPartyHosts") or [])[:20])

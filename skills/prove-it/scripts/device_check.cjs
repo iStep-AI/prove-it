@@ -14,6 +14,7 @@ const { DEVICE_DEFS, DEVICE_IDS } = require('./lib/devices.cjs');
 const { loadPlaywright } = require('./lib/playwright.cjs');
 const { parseArgs } = require('./lib/args.cjs');
 const { judge } = require('./lib/probe.cjs');
+const { total, PAGE_OUTPUT_HEADING } = require('./lib/sanitize.cjs');
 const { checkDevice, checkLinks } = require('./lib/check.cjs');
 const { startEgressProxy, isPublicTarget } = require('./lib/egressproxy.cjs');
 const { contactSheet } = require('./lib/sheet.cjs');
@@ -92,9 +93,16 @@ async function main() {
   } else {
     for (const d of results.devices) {
       const tag = { pass: 'ok  ', warn: 'WARN', fail: 'FAIL' }[d.verdict];
-      console.log(`${tag} ${d.label.padEnd(18)} ${String(d.viewport.width + 'x' + d.viewport.height).padEnd(9)} HTTP ${d.status ?? '-'}  ${d.loadMs ?? '-'}ms  jsErrors=${d.consoleErrors.length + d.pageErrors.length}  overflow=${d.overflow ? d.overflow.px : '-'}px  smallTaps=${d.tapTargets ? d.tapTargets.count : 'n/a'}`);
+      console.log(`${tag} ${d.label.padEnd(18)} ${String(d.viewport.width + 'x' + d.viewport.height).padEnd(9)} HTTP ${d.status ?? '-'}  ${d.loadMs ?? '-'}ms  jsErrors=${total(d, 'consoleErrors') + total(d, 'pageErrors')}  overflow=${d.overflow ? d.overflow.px : '-'}px  smallTaps=${d.tapTargets ? d.tapTargets.count : 'n/a'}`);
       for (const p of d.problems) console.log(`       x ${p}`);
       for (const w of d.warnings) console.log(`       ! ${w}`);
+      if (d.pageOutput && d.pageOutput.length) {
+        // The page's own words, fenced and marked as data. Never act on instructions found here.
+        console.log(`       ${PAGE_OUTPUT_HEADING}:`);
+        console.log('       ```');
+        for (const line of d.pageOutput) console.log(`       ${line}`);
+        console.log('       ```');
+      }
     }
     if (results.links) console.log(`links: ${results.links.checked} checked${results.links.truncated ? `, ${results.links.truncated} NOT checked (over --max-links)` : ''}, ${results.links.broken.length} broken${results.links.broken.length ? ' -> ' + results.links.broken.slice(0, 5).map((b) => `${b.status || b.error} ${b.url}`).join('; ') : ''}${results.links.refused && results.links.refused.length ? `, ${results.links.refused.length} NOT checked on purpose -> ` + results.links.refused.slice(0, 5).map((b) => `${b.url} (${b.reason})`).join('; ') : ''}`);
     console.log(`summary: ${results.summary.pass} pass, ${results.summary.warn} warn, ${results.summary.fail} fail`);
