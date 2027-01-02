@@ -8,7 +8,7 @@ const { attachHeaders, headersFor } = require('./headers.cjs');
 const { pageProbe, judge, autoScroll } = require('./probe.cjs');
 const { checkLink } = require('./netguard.cjs');
 const { isPublicTarget } = require('./egressproxy.cjs');
-const { cleanMessage } = require('./sanitize.cjs');
+const { cleanMessage, locOf, locWithLine, locFromStack, outcome } = require('./sanitize.cjs');
 
 async function checkDevice(pw, browser, id, url, opts) {
   const def = DEVICE_DEFS[id];
@@ -29,12 +29,16 @@ async function checkDevice(pw, browser, id, url, opts) {
   const page = await ctx.newPage();
   const rec = {
     id, label: def.label, kind: def.kind, requestedUrl: url,
-    viewport: ctxOpts.viewport, status: null, finalUrl: null, title: '', loadMs: null, navError: null,
+    viewport: ctxOpts.viewport, status: null, finalUrl: null, loadMs: null, navError: null, consoleCounts: { error: 0, warning: 0 },
     consoleErrors: [], pageErrors: [], failedRequests: [], refusedRequests: refused, overflow: null, offscreen: [], tapTargets: null,
     viewportMeta: null, expectText: [], screenshot: null, fold: null,
   };
   const pageOrigin = origin;
-  const shortUrl = (u) => { try { const o = new URL(u); return (o.host + o.pathname).slice(0, 60); } catch (e) { return String(u).slice(0, 60); } };
+  // Only WHERE a problem happened is recorded (0.1.18): a same-origin path or another site's host, never the page's words.
+  // --raw-page-text (a person at a terminal, see README) also keeps the raw messages in memory to print on that terminal only.
+  const raw = opts.rawPageText ? [] : null;
+  rec._raw = raw;
+  const keepRaw = (label, text) => { if (raw && raw.length < 50) raw.push(`${label}: ${cleanMessage(text)}`); };
   const thirdParty = (u) => { try { const o = new URL(u); return /^https?:$/.test(o.protocol) && o.origin !== pageOrigin; } catch (e) { return false; } };
   rec.thirdPartyIssues = [];
   // Other sites this page asked for (fonts, analytics, a CDN): listed in the report as information, not as failures. The egress
@@ -43,21 +47,30 @@ async function checkDevice(pw, browser, id, url, opts) {
   const pageSite = siteOf(new URL(url).hostname);
   const hosts = new Set();
   page.on('request', (r) => { try { const o = new URL(r.url()); if (/^https?:$/.test(o.protocol) && siteOf(o.hostname) !== pageSite) hosts.add(siteOf(o.hostname)); } catch (e) { /* not a URL */ } });
+  const method = (r) => (/^[A-Z]{3,7}$/.test(r.method()) ? r.method() : 'GET');
   page.on('console', (m) => {
-    if (m.type() !== 'error') return;
-    const loc = m.location() && m.location().url;
+    const type = m.type();
+    if (type === 'warning') { rec.consoleCounts.warning += 1; return; }
+    if (type !== 'error') return;
+    rec.consoleCounts.error += 1;
+    const l = m.location() || {};
+    keepRaw('console error', m.text());
     // "Failed to load resource" for another site's file (analytics beacon, ad, font) is a warning, not a page bug.
-    if (/^Failed to load resource/i.test(m.text()) && loc && thirdParty(loc)) rec.thirdPartyIssues.push(`console: ${m.text().slice(0, 60)} (${shortUrl(loc)})`);
-    else rec.consoleErrors.push(m.text());
+    if (/^Failed to load resource/i.test(m.text()) && l.url && thirdParty(l.url)) rec.thirdPartyIssues.push(`console error ${locOf(l.url, pageOrigin)}`);
+    else rec.consoleErrors.push(locWithLine(l.url, pageOrigin, l.lineNumber, l.columnNumber));
   });
-  page.on('pageerror', (e) => rec.pageErrors.push(String(e && e.message ? e.message : e)));
+  page.on('pageerror', (e) => { keepRaw('page error', e && e.message ? e.message : e); rec.pageErrors.push(locFromStack(e && e.stack, pageOrigin)); });
   page.on('requestfailed', (r) => {
     const f = (r.failure() && r.failure().errorText) || 'failed';
     if (/ERR_ABORTED/.test(f)) return; // navigations and cancelled prefetches
-    (thirdParty(r.url()) ? rec.thirdPartyIssues : rec.failedRequests).push(`${r.method()} ${thirdParty(r.url()) ? shortUrl(r.url()) : r.url().slice(0, 160)} (${f})`);
+    keepRaw('failed request', `${r.method()} ${r.url()} (${f})`);
+    (thirdParty(r.url()) ? rec.thirdPartyIssues : rec.failedRequests).push(`${method(r)} ${outcome(f)} ${locOf(r.url(), pageOrigin)}`);
   });
   page.on('response', (r) => {
-    if (r.status() >= 400 && r.request().resourceType() !== 'document') (thirdParty(r.url()) ? rec.thirdPartyIssues : rec.failedRequests).push(`${r.status()} ${thirdParty(r.url()) ? shortUrl(r.url()) : r.url().slice(0, 160)}`);
+    if (r.status() >= 400 && r.request().resourceType() !== 'document') {
+      keepRaw('failed request', `${r.status()} ${r.url()}`);
+      (thirdParty(r.url()) ? rec.thirdPartyIssues : rec.failedRequests).push(`${method(r.request())} ${outcome(r.status())} ${locOf(r.url(), pageOrigin)}`);
+    }
   });
 
   let probe = null;
@@ -78,7 +91,7 @@ async function checkDevice(pw, browser, id, url, opts) {
     try { probe = await page.evaluate(pageProbe, { kind: def.kind, deviceW: ctxOpts.viewport.width }); } catch (e) { rec.pageErrors.push('probe failed: ' + String(e.message).split('\n')[0]); }
   }
   if (probe) {
-    rec.title = probe.title;
+    if (raw) raw.unshift(`title: ${cleanMessage(probe.title)}`);
     rec.overflow = { viewportW: probe.W, docW: probe.docW, px: Math.max(0, probe.docW - probe.W) };
     rec.offscreen = probe.offscreen;
     rec.tapTargets = def.kind === 'desktop' ? null : probe.small;
@@ -125,8 +138,8 @@ async function checkLinks(pw, browser, url, linkList, opts, probe) {
     // one too, unless you named a local address) is resolved once, judged and connected to like the egress proxy does (see
     // netguard.cjs). The response body is never read.
     const r = await checkLink(l, origin, opts, (t) => headersFor(t, origin, opts.headers), probe);
-    // The link text came from the page: stored and printed only after cleaning (sanitize.cjs).
-    const shown = cleanMessage(l); const err = r.error ? cleanMessage(r.error) : r.error;
+    // The link came from the page: only its same-origin path (or another site's host) is stored (sanitize.cjs).
+    const shown = locOf(l, origin); const err = r.error ? cleanMessage(r.error, 120).replace(/https?:\/\/\S+/g, (u) => locOf(u, origin)) : r.error;
     out.results.push({ url: shown, status: r.status, error: err, ...(r.refused ? { refused: cleanMessage(r.refused) } : {}) });
     if (r.refused) out.refused.push({ url: shown, reason: cleanMessage(r.refused) });
     else if (r.error || r.status >= 400) out.broken.push({ url: shown, status: r.status, error: err });

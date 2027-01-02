@@ -10,10 +10,26 @@ Agents constantly report success they never checked. "QA passed", while the main
 
 - the tests it ran, with the real command, exit code and last lines (and a warning when the suite "passed" without running a single test)
 - the live page opened on phone, tablet and desktop sizes, with screenshots
-- HTTP status, console errors, failed requests, broken links
+- HTTP status, console errors and warnings, failed requests, broken links (where each happened: file:line, method, status, path or host; never the page's own words)
 - horizontal overflow (page wider than the screen = broken mobile layout), elements cut off at the edge, taps under 44px
 - proof that the text you just changed is really on the page
 - every claim marked **VERIFIED**, **NOT VERIFIED** or **FAILED**, and a list of what was never checked
+
+## What the agent sees from a page, and what only you see
+
+The page you check can write anything into its console, its error messages and its title. None of that reaches the agent or the report
+(0.1.18). Per device the report keeps only where a problem was: `console error: /static/app.js:12:5`, `failed request: GET 404 /api/cart`,
+`third-party: GET 404 fonts.example.com`, counts by console level, and elements by tag, role and `data-testid`
+(`button[data-testid=buy]`). No title, no message text, no link or element text, no query strings.
+
+To read the raw messages yourself, run this in your own terminal (not through an agent):
+
+```
+node skills/prove-it/scripts/device_check.cjs https://preview.example.com --raw-page-text
+```
+
+It prints the page's console and error messages and title on your terminal only, in a block marked as untrusted. It refuses to run without
+a terminal (an agent tool call, a script, a pipe) and with `--json`, and it never writes that text to `results.json` or `PROOF.md`.
 
 ## Before / after
 
@@ -26,7 +42,7 @@ Without the skill: "Done! The page is responsive." With it, [PROOF.md](docs/exam
 ```
 FAILED   the bakery page fits on a phone and a tablet   [D1]
   page is 863px wider than the 393px screen (horizontal scroll)
-  1 element(s) cut off at the right edge: div.promo (1240px wide)
+  1 element(s) cut off at the right edge: div (1240px wide)
 VERIFIED the Order now button is on the page            [X1]
 FAILED   every link on the page works                   [L1]   (404 /missing-page.html)
 ```

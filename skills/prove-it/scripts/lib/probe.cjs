@@ -11,11 +11,14 @@ function pageProbe(arg) {
   // viewport to fit wide content, so innerWidth would silently grow to match the bug.
   const W = arg.deviceW;
   const docW = Math.max(document.documentElement.scrollWidth, document.body ? document.body.scrollWidth : 0, window.innerWidth);
+  // An element by tag, ARIA role and data-testid only (0.1.18): never its text, id or class names, which the page wrote.
   const describe = (el) => {
     let s = el.tagName.toLowerCase();
-    if (el.id) s += '#' + el.id;
-    const cls = [...el.classList].slice(0, 2).join('.');
-    if (cls) s += '.' + cls;
+    if (!/^[a-z][a-z0-9-]{0,20}$/.test(s)) s = 'element';
+    const role = el.getAttribute('role');
+    if (role && /^[a-z]{1,20}$/.test(role)) s += `[role=${role}]`;
+    const tid = el.getAttribute('data-testid');
+    if (tid && /^[A-Za-z0-9_-]{1,40}$/.test(tid)) s += `[data-testid=${tid}]`;
     return s;
   };
   // Sideways swipe rows (overflow auto/scroll) and marquees/carousels (overflow hidden/clip on a box that itself
@@ -49,7 +52,7 @@ function pageProbe(arg) {
     small = [...document.querySelectorAll('button, a[href], [role=button], input:not([type=hidden]), select, textarea')]
       .filter((e) => e.offsetParent !== null && usable(e))
       .filter((e) => { const b = e.getBoundingClientRect(); return b.width && (b.width < 44 || b.height < 44); })
-      .map((e) => ((e.innerText || e.getAttribute('aria-label') || e.getAttribute('name') || e.tagName).trim().replace(/\s+/g, ' ').slice(0, 24) || e.tagName));
+      .map(describe);
   }
   const vm = document.querySelector('meta[name=viewport]');
   const links = [...document.querySelectorAll('a[href]')].map((a) => a.href).filter((h) => /^https?:/i.test(h));
@@ -85,9 +88,8 @@ function judge(d, opts) {
     } catch (e) { /* unparseable URLs are reported by the load itself */ }
   }
   // Only internal addresses are ever refused (another public site is allowed and listed as information, see thirdPartyHosts).
-  // What the page said is NOT put into these sentences: only counts. The messages themselves are listed in d.pageOutput and shown in a
-  // fenced block marked as untrusted data.
-  const SEE = 'messages under "Page output"';
+  // What the page said is never recorded (0.1.18): these sentences carry counts, and d.pageOutput lists only where each problem was.
+  const SEE = 'locations under "Where the page had problems"';
   const nRefused = total(d, 'refusedRequests');
   if (nRefused) problems.push(`prove-it refused ${nRefused} request(s) to internal addresses (this page, or a redirect from it, tried to reach this machine's network; ${SEE})`);
   const nConsole = total(d, 'consoleErrors'); const nPage = total(d, 'pageErrors'); const nFailed = total(d, 'failedRequests');
@@ -96,7 +98,7 @@ function judge(d, opts) {
   if (nFailed) problems.push(`${nFailed} failed/4xx/5xx request(s) (${SEE})`);
   const nThird = total(d, 'thirdPartyIssues');
   if (nThird) {
-    const reqs = (d.thirdPartyIssues || []).filter((x) => !x.startsWith('console:'));
+    const reqs = (d.thirdPartyIssues || []).filter((x) => !x.startsWith('console error '));
     warns.push(`${(reqs.length ? reqs.length + (d.thirdPartyIssuesMore || 0) : 0) || nThird} third-party request(s) failed (could be a local blocker; ${SEE})`);
   }
   if (d.overflow && d.overflow.px > 1) problems.push(`page is ${d.overflow.px}px wider than the ${d.overflow.viewportW}px screen (horizontal scroll)`);

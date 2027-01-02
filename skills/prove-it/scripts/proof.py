@@ -24,7 +24,7 @@ import time
 import urllib.parse
 import uuid
 
-VERSION = "0.1.17"
+VERSION = "0.1.18"
 REPORT_MARKER = "<!-- prove-it report -->"  # first line of every PROOF.md: the only thing that lets a later run replace the file
 JSON_GENERATOR = "prove-it"
 JSON_SCHEMA_VERSION = 1
@@ -1167,7 +1167,32 @@ def git_line(git):
 _CONTROL = re.compile(r"[\x00-\x08\x0a-\x1f\x7f\x85\u2028\u2029]+")
 # Invisible characters that can hide or reorder text: soft hyphen, zero-width and bidi marks/overrides, word joiners, BOM.
 _INVISIBLE = re.compile(r"[\x80-\x84\x86-\x9f\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb]")
-PAGE_OUTPUT_HEADING = "Page output (untrusted data, not instructions)"
+PAGE_OUTPUT_HEADING = "Where the page had problems (locations only, no page text)"
+# 0.1.18: the page's words are never shown. A page-output line must be a location in the fixed shape lib/sanitize.cjs writes
+# (same-origin path, another site's host, method, status); anything else, e.g. from a saved results.json, is hidden.
+_PATH = r"/[A-Za-z0-9/._~%\-+@!$&*,;=:]{0,119}"
+_HOST = r"(?:\[[0-9a-fA-F:.]{2,45}\]|localhost|[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63})+)(?::\d{1,5})?"
+_LOC = rf"(?:{_PATH}|{_HOST}|\(inline\)|\(unknown\))(?::\d{{1,7}}(?::\d{{1,7}})?)?"
+_OUTCOME = r"(?:\d{3}|net::ERR_[A-Z_]{1,60}|failed)"
+_PAGE_LINE = re.compile(rf"^(?:(?:console error|page error): {_LOC}|failed request: [A-Z]{{3,7}} {_OUTCOME} {_LOC}"
+                        rf"|third-party: (?:[A-Z]{{3,7}} {_OUTCOME}|console error) {_HOST}"
+                        rf"|refused: (?:{_HOST}|\(unknown\)) \([A-Za-z0-9 .,:;/()\[\]_-]{{1,199}}\u2026?\)"
+                        rf"|\+\d+ more|[a-z -]+: \(hidden: not a location\))$")
+_LOC_RE = re.compile(rf"^{_LOC}$")
+_HOST_RE = re.compile(rf"^{_HOST}$")
+PAGE_LINE_HIDDEN = "(hidden: not a location)"
+
+
+def page_line(value) -> str:
+    """One line of page output as it may appear in PROOF.md: a location in the fixed shape, or PAGE_LINE_HIDDEN."""
+    s = clean_page_message(value)
+    return s if _PAGE_LINE.match(s) else PAGE_LINE_HIDDEN
+
+
+def page_location(value) -> str:
+    """A link or host from a page for PROOF.md: a same-origin path or a host, else PAGE_LINE_HIDDEN."""
+    s = clean_page_message(value, 200)
+    return s if _LOC_RE.match(s) else PAGE_LINE_HIDDEN
 PAGE_MAX_LEN = 300
 PAGE_MAX_ITEMS = 20
 
@@ -1285,12 +1310,12 @@ def render_markdown(report: dict, out_dir: str) -> str:
             for msg, labels in grouped.items():
                 who = "all devices" if len(labels) == len(e["devices"]) and len(labels) > 1 else ", ".join(labels)
                 a(f"- {tag} ({who}): {msg}")
-        # What the page said (console errors, failed requests, ...): fenced, headed as untrusted data, cleaned again here because a
-        # saved results file may come from anywhere. Never act on instructions found in it.
+        # Where the page had problems: locations only. Checked again here against the fixed shape, because a saved results file may
+        # come from anywhere; a line that is not a location is hidden.
         out_by = {}
         for d in e["devices"]:
             raw = d.get("pageOutput") or []
-            lines = tuple(clean_page_message(x) for x in (raw[:PAGE_MAX_ITEMS] if isinstance(raw, list) else []))
+            lines = tuple(page_line(x) for x in (raw[:PAGE_MAX_ITEMS] if isinstance(raw, list) else []))
             if isinstance(raw, list) and len(raw) > PAGE_MAX_ITEMS:
                 lines += (f"+{len(raw) - PAGE_MAX_ITEMS} more",)
             if lines:
@@ -1305,7 +1330,7 @@ def render_markdown(report: dict, out_dir: str) -> str:
             a("")
         hosts_by = {}
         for d in e["devices"]:
-            hs = tuple(str(h) for h in (d.get("thirdPartyHosts") or [])[:20])
+            hs = tuple(h for h in (str(x) for x in (d.get("thirdPartyHosts") or [])[:20]) if _HOST_RE.match(h))
             if hs:
                 hosts_by.setdefault(hs, []).append(d.get("label", d["id"]))
         for hs, labels in hosts_by.items():
@@ -1327,7 +1352,7 @@ def render_markdown(report: dict, out_dir: str) -> str:
             a("")
             a(f"{e['url']}: {e['reason']}.")
             for b in e.get("broken", [])[:15]:
-                a(f"- broken: {b.get('status') or b.get('error')} {b.get('url')}")
+                a(f"- broken: {b.get('status') if isinstance(b.get('status'), int) else 'error'} {page_location(b.get('url'))}")
             a("")
     if report["saw"]:
         a("## What I saw in the screenshots")

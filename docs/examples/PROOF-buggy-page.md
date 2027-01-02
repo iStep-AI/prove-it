@@ -35,7 +35,7 @@ Generated 2026-12-26 23:49 by prove-it 0.1.0. Code at commit 77e985a (uncommitte
 | Desktop 1440 | 1440x900 | 200 | 16 ms | 0 | none | n/a | PASS |
 
 - FAIL (iPhone 15): page is 863px wider than the 393px screen (horizontal scroll)
-- FAIL (iPhone 15, iPhone 15 Pro Max, iPad portrait, iPad landscape, Pixel 7): 1 element(s) cut off at the right edge: div.promo (1240px wide)
+- FAIL (iPhone 15, iPhone 15 Pro Max, iPad portrait, iPad landscape, Pixel 7): 1 element(s) cut off at the right edge: div (1240px wide)
 - FAIL (iPhone 15 Pro Max): page is 827px wider than the 430px screen (horizontal scroll)
 - FAIL (iPad portrait): page is 422px wider than the 834px screen (horizontal scroll)
 - FAIL (iPad landscape): page is 63px wider than the 1194px screen (horizontal scroll)

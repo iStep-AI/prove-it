@@ -42,11 +42,16 @@ Options:
   --no-sheet          Skip the contact sheet image.
   --sheet-from FILE   Rebuild contact-sheet.png from an earlier results.json and its screenshots (no page is loaded).
   --json              Print results.json to stdout instead of the human summary.
+  --raw-page-text     For a person at a terminal only: also print the page's own console messages, error messages and
+                      title on this terminal. Refused without a terminal (an agent, a script, a pipe) and with --json.
+                      Never written to results.json or any report.
   --version, --help
 
-Per device it records: HTTP status, final URL, title, load time, console errors, uncaught page errors, failed or
-4xx/5xx requests (other sites' failures are warnings, yours are failures), horizontal overflow (page wider than the screen), elements cut off at the right edge, taps
-smaller than 44px, a missing viewport meta tag, and a full-page screenshot.
+Per device it records: HTTP status, final URL, load time, console errors and warnings (counts, and where each error
+happened: same-origin file:line or another site's host), uncaught page errors (where), failed or 4xx/5xx requests (method,
+status and same-origin path; other sites by host only, as warnings), horizontal overflow (page wider than the screen),
+elements cut off at the right edge and taps smaller than 44px (by tag, role and data-testid), a missing viewport meta tag,
+and a full-page screenshot. The page's own words (message text, title, link or element text) are not recorded.
 
 Exit: 0 pass or warn only, 1 a device failed, 2 usage/environment error.`;
 

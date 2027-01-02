@@ -30,6 +30,7 @@ function parseArgs(argv) {
     else if (a === '--no-scroll') { o.scroll = false; }
     else if (a === '--no-sheet') { o.sheet = false; }
     else if (a === '--json') { o.json = true; }
+    else if (a === '--raw-page-text') { o.rawPageText = true; }
     else if (a.startsWith('--')) { throw new Error(`unknown option ${a}`); }
     else if (!o.url) { o.url = a; }
     else { throw new Error(`unexpected argument ${a}`); }

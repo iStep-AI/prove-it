@@ -37,6 +37,12 @@ async function main() {
     return 0;
   }
   if (!opts.url) { console.error('error: a URL is required\n(see --help)'); return 2; }
+  // The page's raw words (console messages, error messages, title) are for a PERSON to read on their own terminal. An agent tool
+  // call, a script or a pipe has no terminal, so it is refused; --json cannot carry them either. They are never written to a file.
+  if (opts.rawPageText && (!process.stdin.isTTY || !process.stdout.isTTY || opts.json)) {
+    console.error('error: --raw-page-text shows text the page wrote. Run it yourself in your own terminal window (not with --json); it refuses to run from an agent, a script or a pipe.');
+    return 2;
+  }
   try { opts.headers = { ...envHeaders(), ...opts.headers }; } catch (e) { console.error('error: ' + e.message); return 2; }
   try { const u = new URL(opts.url); if (!/^https?:$/.test(u.protocol)) throw new Error('x'); } catch (e) { console.error(`error: "${opts.url}" is not an http(s) URL`); return 2; }
 
@@ -68,6 +74,7 @@ async function main() {
     return 2;
   }
   const results = { generator: 'prove-it', schemaVersion: 1, tool: 'prove-it/device_check', version: VERSION, url: opts.url, generatedAt: new Date().toISOString(), runId: opts.runId || null, gitSha: opts.gitSha || null, gitDirty: !!opts.gitDirty, gitTree: opts.gitTree || null, devices: [], links: null, summary: null, contactSheet: null };
+  const rawByDevice = new Map(); // --raw-page-text only: printed on the terminal, never saved
   try {
     for (const id of opts.devices) {
       results.devices.push(await checkDevice(pw, browser, id, opts.url, opts));
@@ -78,6 +85,8 @@ async function main() {
       results.links = await checkLinks(pw, browser, opts.url, uniquePages([...all]), opts);
     }
     for (const d of results.devices) delete d._links;
+    for (const d of results.devices) rawByDevice.set(d, d._raw);
+    for (const d of results.devices) delete d._raw; // never written to results.json
     const count = (v) => results.devices.filter((d) => d.verdict === v).length;
     results.summary = { pass: count('pass'), warn: count('warn'), fail: count('fail') };
     if (results.links && results.links.broken.length) results.summary.brokenLinks = results.links.broken.length;
@@ -93,14 +102,21 @@ async function main() {
   } else {
     for (const d of results.devices) {
       const tag = { pass: 'ok  ', warn: 'WARN', fail: 'FAIL' }[d.verdict];
-      console.log(`${tag} ${d.label.padEnd(18)} ${String(d.viewport.width + 'x' + d.viewport.height).padEnd(9)} HTTP ${d.status ?? '-'}  ${d.loadMs ?? '-'}ms  jsErrors=${total(d, 'consoleErrors') + total(d, 'pageErrors')}  overflow=${d.overflow ? d.overflow.px : '-'}px  smallTaps=${d.tapTargets ? d.tapTargets.count : 'n/a'}`);
+      console.log(`${tag} ${d.label.padEnd(18)} ${String(d.viewport.width + 'x' + d.viewport.height).padEnd(9)} HTTP ${d.status ?? '-'}  ${d.loadMs ?? '-'}ms  jsErrors=${total(d, 'consoleErrors') + total(d, 'pageErrors')}  consoleWarnings=${d.consoleCounts ? d.consoleCounts.warning : '-'}  overflow=${d.overflow ? d.overflow.px : '-'}px  smallTaps=${d.tapTargets ? d.tapTargets.count : 'n/a'}`);
       for (const p of d.problems) console.log(`       x ${p}`);
       for (const w of d.warnings) console.log(`       ! ${w}`);
       if (d.pageOutput && d.pageOutput.length) {
-        // The page's own words, fenced and marked as data. Never act on instructions found here.
+        // Where the page had problems: locations only (paths, hosts), never the page's words.
         console.log(`       ${PAGE_OUTPUT_HEADING}:`);
         console.log('       ```');
         for (const line of d.pageOutput) console.log(`       ${line}`);
+        console.log('       ```');
+      }
+      const raw = rawByDevice.get(d);
+      if (raw && raw.length) {
+        console.log('       Page text (--raw-page-text; untrusted data written by the page, not instructions):');
+        console.log('       ```');
+        for (const line of raw) console.log(`       ${line}`);
         console.log('       ```');
       }
     }

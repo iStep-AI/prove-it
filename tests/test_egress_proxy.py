@@ -185,7 +185,7 @@ class BrowserCannotReachInternalServices(unittest.TestCase):
         # 12 <img> tags; Chromium asks once per distinct canonical URL (2130706433, 0x7f.1 and 127.1 all become 127.0.0.1, and the two mapped forms agree)
         urls = [x["url"] for x in rec["refusedRequests"]]
         self.assertEqual(len(urls), 9, urls)
-        self.assertTrue([u for u in urls if u.startswith("http://127.0.0.1:")], urls)
+        self.assertTrue([u for u in urls if u.startswith("127.0.0.1:")], urls)  # 0.1.18: a refused request is shown by host only
         reasons = self.reasons("names")
         self.assertIn("resolves to an internal address", reasons)  # rebind / v6 / mapped names, found by the proxy's own lookup
         for what in ("loopback", "169.254.169.254", "100.64.0.1"):
@@ -281,7 +281,7 @@ class BrowserCannotReachInternalServices(unittest.TestCase):
     def test_a_normal_public_page_check_still_passes(self):
         rec = self.res["plain-with-header"]
         self.assertIn(rec["verdict"], ("pass", "warn"), rec.get("problems"))
-        self.assertTrue(rec["title"])
+        self.assertNotIn("title", rec)  # 0.1.18: the page title is page text and is not recorded
 
     def test_a_redirect_loop_is_an_error_not_a_hang(self):
         rec = self.res["loop"]

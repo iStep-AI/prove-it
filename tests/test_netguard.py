@@ -358,7 +358,7 @@ class WholeToolSsrf(unittest.TestCase):
             with open(os.path.join(out, "results.json")) as f:
                 res = json.load(f)
             self.assertEqual(secret.seen, [], "the internal service was contacted through a redirect")
-            self.assertEqual([x["url"] for x in res["links"]["refused"]], [url + "bounce"])
+            self.assertEqual([x["url"] for x in res["links"]["refused"]], ["/bounce"])  # 0.1.18: a same-origin link is shown by path only
             self.assertEqual(res["links"]["broken"], [])
             self.assertIn("NOT checked on purpose", r.stdout)
         finally:
